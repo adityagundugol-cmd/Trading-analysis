@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Google News</title>
+<item>
+<title><![CDATA[Reliance Industries Q1 results: net profit beats estimates on retail &amp; Jio growth]]></title>
+<link>https://example.com/a</link>
+<pubDate>Mon, 06 Jul 2026 09:30:00 GMT</pubDate>
+<source url="https://example.com">Economic Times</source>
+</item>
+<item>
+<title>RIL announces new energy capex of &#8377;75,000 crore &amp; battery gigafactory timeline</title>
+<link>https://example.com/b</link>
+<pubDate>Sun, 05 Jul 2026 14:00:00 GMT</pubDate>
+<source url="https://example.com">Moneycontrol</source>
+</item>
+<item>
+<title><![CDATA[Brokerages split on Reliance after AGM — targets &quot;raised&quot; by two houses]]></title>
+<link>https://example.com/c</link>
+<pubDate>Sat, 04 Jul 2026 08:00:00 GMT</pubDate>
+<source url="https://example.com">Business Standard</source>
+</item>
+</channel>
+</rss>

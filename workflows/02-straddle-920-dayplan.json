@@ -1,0 +1,512 @@
+{
+  "name": "02 — 9:20 Short Straddle Day Plan (NIFTY, rules + risk audit)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 02 — 9:20 ATM Short Straddle Day Plan\n\nRules engine for the classic 9:20 NIFTY short straddle:\nATM CE+PE sold at 09:20 IST, **leg-wise SL** (default 25%),\nno re-entry, hard time exit 15:15 IST, event-day exclusion.\n\n**Call it:**\n```\nPOST /webhook/straddle-920\n{ \"index\": \"NIFTY\", \"capital\": 200000, \"lots\": 1,\n  \"sl_percent\": 25, \"event_day\": false,\n  \"events\": [] }\n```\nSet the Gemini credential on the model node.\nNSE option-chain premiums are fetched best-effort; when blocked,\nthe plan ships SL *formulas* instead of fabricated premiums.\n\n⚠️ Lot sizes / expiry weekdays change by circular — verify the\nconstants in **Normalize Straddle Input** against current NSE rules.",
+        "width": 440,
+        "height": 420,
+        "color": 4
+      },
+      "name": "Note - Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1500,
+        -60
+      ],
+      "id": "baf92606-8b53-4ba2-8c8a-6adc3c52a99c"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "straddle-920",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook - Straddle Plan",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1460,
+        420
+      ],
+      "id": "7c70c149-5aaa-4926-8cd8-a7ef29763b94",
+      "webhookId": "dfa2d08c-67ff-423e-8248-2f45a274bc3f"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize the 9:20 short-straddle request.\n// Body/query: { index, capital, lots, sl_percent, event_day, events, margin_per_lot }\n//\n// CONTRACT CONSTANTS (verify against current NSE circulars before relying on\n// them — lot sizes and expiry weekdays have changed repeatedly since 2024):\n//   NIFTY:     weekly expiry TUESDAY (post Sep-2025 NSE change), lot 75, strike step 50\n//   BANKNIFTY: weeklies discontinued (SEBI 2024 rationalization) -> monthly only,\n//              last Tuesday of month, lot 35, strike step 100\n\nconst CONTRACTS = {\n  NIFTY: { yahoo: '^NSEI', step: 50, lot: 75, weekly: true, expiryWeekday: 2, label: 'NIFTY 50' },\n  BANKNIFTY: { yahoo: '^NSEBANK', step: 100, lot: 35, weekly: false, expiryWeekday: 2, label: 'BANK NIFTY' },\n};\n\nconst req = $input.first().json;\nconst body = req.body && typeof req.body === 'object' ? req.body : {};\nconst query = req.query && typeof req.query === 'object' ? req.query : {};\nconst pick = (k) => (body[k] !== undefined ? body[k] : query[k]);\n\nconst warnings = [];\nconst index = String(pick('index') || 'NIFTY').trim().toUpperCase().replace(/\\s+/g, '');\nif (!CONTRACTS[index]) {\n  return [{ json: { valid: false, error: \"Field 'index' must be NIFTY or BANKNIFTY (default NIFTY). Note: post-SEBI 2024 rationalization only NIFTY retains a weekly expiry.\" } }];\n}\nconst c = CONTRACTS[index];\nif (!c.weekly) warnings.push('BANKNIFTY weekly expiries were discontinued; this plan uses the nearest MONTHLY expiry, which decays far slower — the classic 9:20 straddle economics do not transfer 1:1.');\n\nlet capital = Number(pick('capital'));\nif (!Number.isFinite(capital) || capital <= 0) { capital = 200000; warnings.push('No valid capital supplied; defaulting to INR 200,000.'); }\n\nlet lots = parseInt(pick('lots'), 10);\nif (!Number.isFinite(lots) || lots < 1) { lots = 1; }\n\nlet slPercent = Number(pick('sl_percent'));\nif (!Number.isFinite(slPercent) || slPercent <= 0) slPercent = 25;\nif (slPercent > 100) { warnings.push('sl_percent above 100 is outside the studied 25-40 band; clamped to 100.'); slPercent = 100; }\nif (slPercent < 25 || slPercent > 40) warnings.push(`sl_percent ${slPercent} is outside the commonly back-tested 25-40% band.`);\n\nlet marginPerLot = Number(pick('margin_per_lot'));\nif (!Number.isFinite(marginPerLot) || marginPerLot <= 0) marginPerLot = 175000; // rough SEBI-norm estimate; broker-specific\n\nconst eventDay = pick('event_day') === true || String(pick('event_day')).toLowerCase() === 'true';\nconst events = Array.isArray(pick('events')) ? pick('events').map(String).slice(0, 10) : [];\n\nreturn [{\n  json: {\n    valid: true,\n    index, contract: c,\n    capital, lots, slPercent, marginPerLot,\n    eventDay, events,\n    warnings,\n    requestedAt: new Date().toISOString(),\n  },\n}];\n"
+      },
+      "name": "Normalize Straddle Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1240,
+        420
+      ],
+      "id": "feb4ad80-f50e-4d40-861f-1066e0374463"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1020,
+        420
+      ],
+      "id": "5c510839-7e64-4f0c-8593-f07a7bc12bae"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', error: $json.error }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "name": "Respond - Bad Request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -800,
+        620
+      ],
+      "id": "9c259f79-4bb9-411e-81c0-9d8f0e1ca1f6"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ encodeURIComponent($json.contract.yahoo) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "5d"
+            },
+            {
+              "name": "interval",
+              "value": "15m"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch Index Spot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -800,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "c399a73a-1e9d-4e89-8429-bacd9ade4783"
+    },
+    {
+      "parameters": {
+        "url": "https://query1.finance.yahoo.com/v8/finance/chart/%5EINDIAVIX",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "5d"
+            },
+            {
+              "name": "interval",
+              "value": "1d"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch India VIX",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -580,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "8a8ea9cb-4272-4993-8b12-cc2ee6345c4a"
+    },
+    {
+      "parameters": {
+        "url": "=https://www.nseindia.com/api/option-chain-indices?symbol={{ $('Normalize Straddle Input').first().json.index }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/plain, */*"
+            },
+            {
+              "name": "Accept-Language",
+              "value": "en-US,en;q=0.9"
+            },
+            {
+              "name": "Referer",
+              "value": "https://www.nseindia.com/option-chain"
+            }
+          ]
+        }
+      },
+      "name": "Fetch NSE Option Chain",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -360,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "d14fa35f-b457-40e1-84a5-bc311ea28090"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// 9:20 SHORT STRADDLE — DETERMINISTIC PLAN ENGINE\n// Computes: ATM strike, expiry & DTE, leg-wise SL levels, breakevens, margin,\n// worst-case double-stop estimate, session-timing state, rule checklist.\n// Option premiums come from the NSE option-chain endpoint when reachable;\n// when it is blocked (common from cloud IPs) the plan degrades to formula\n// mode and says so explicitly — it never fabricates premiums.\n// Pulls: 'Normalize Straddle Input', 'Fetch Index Spot', 'Fetch India VIX',\n//        'Fetch NSE Option Chain'\n// ============================================================================\n\nconst cfg = $('Normalize Straddle Input').first().json;\nconst spotResp = $('Fetch Index Spot').first().json;\nconst vixResp = $('Fetch India VIX').first().json;\nconst chainResp = $('Fetch NSE Option Chain').first().json;\n\nconst r2 = (x) => (Number.isFinite(x) ? Math.round(x * 100) / 100 : null);\nconst IST_OFFSET_MIN = 330;\n\nfunction parseChart(resp) {\n  try {\n    const r = resp && resp.chart && resp.chart.result && resp.chart.result[0];\n    if (!r || !Array.isArray(r.timestamp)) return null;\n    const q = r.indicators.quote[0];\n    const bars = [];\n    for (let i = 0; i < r.timestamp.length; i++) {\n      if (q.close[i] == null) continue;\n      bars.push({ t: r.timestamp[i], o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i] });\n    }\n    return bars.length ? { meta: r.meta || {}, bars } : null;\n  } catch (e) { return null; }\n}\n\nconst nowUtc = new Date();\nconst nowIst = new Date(nowUtc.getTime() + IST_OFFSET_MIN * 60000);\nconst istHM = nowIst.getUTCHours() * 100 + nowIst.getUTCMinutes();\nconst istWeekday = nowIst.getUTCDay(); // 0=Sun\nconst istDateStr = nowIst.toISOString().slice(0, 10);\n\n// --- spot -------------------------------------------------------------------\nconst spotChart = parseChart(spotResp);\nif (!spotChart) {\n  return [{ json: { valid: false, error: `Could not fetch index data for ${cfg.index} (${cfg.contract.yahoo}) from Yahoo Finance.` } }];\n}\nconst spot = spotChart.meta.regularMarketPrice != null\n  ? spotChart.meta.regularMarketPrice\n  : spotChart.bars[spotChart.bars.length - 1].c;\nconst prevClose = spotChart.meta.chartPreviousClose != null\n  ? spotChart.meta.chartPreviousClose\n  : (spotChart.bars.length > 1 ? spotChart.bars[spotChart.bars.length - 2].c : spot);\nconst gapPct = ((spot - prevClose) / prevClose) * 100;\n\n// --- VIX ----------------------------------------------------------------------\nlet vix = null, vixChangePct = null;\nconst vixChart = parseChart(vixResp);\nif (vixChart) {\n  const vb = vixChart.bars;\n  vix = vixChart.meta.regularMarketPrice != null ? vixChart.meta.regularMarketPrice : vb[vb.length - 1].c;\n  const vPrev = vb.length > 1 ? vb[vb.length - 2].c : null;\n  if (vPrev) vixChangePct = ((vix - vPrev) / vPrev) * 100;\n}\n\n// --- ATM strike & expiry ------------------------------------------------------\nconst step = cfg.contract.step;\nconst atmStrike = Math.round(spot / step) * step;\n\nfunction nextWeeklyExpiry(fromIst, weekday) {\n  const d = new Date(fromIst.getTime());\n  let add = (weekday - d.getUTCDay() + 7) % 7;\n  // expiry day itself counts until market close (15:30 IST)\n  if (add === 0 && (d.getUTCHours() * 100 + d.getUTCMinutes()) > 1530) add = 7;\n  d.setUTCDate(d.getUTCDate() + add);\n  return d;\n}\nfunction lastWeekdayOfMonth(year, monthIdx, weekday) {\n  const d = new Date(Date.UTC(year, monthIdx + 1, 0)); // last day of month\n  const back = (d.getUTCDay() - weekday + 7) % 7;\n  d.setUTCDate(d.getUTCDate() - back);\n  return d;\n}\nlet expiry;\nif (cfg.contract.weekly) {\n  expiry = nextWeeklyExpiry(nowIst, cfg.contract.expiryWeekday);\n} else {\n  expiry = lastWeekdayOfMonth(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), cfg.contract.expiryWeekday);\n  if (expiry.toISOString().slice(0, 10) < istDateStr) {\n    expiry = lastWeekdayOfMonth(nowIst.getUTCFullYear(), nowIst.getUTCMonth() + 1, cfg.contract.expiryWeekday);\n  }\n}\nconst expiryDateStr = expiry.toISOString().slice(0, 10);\nconst dte = Math.max(0, Math.round((Date.parse(expiryDateStr) - Date.parse(istDateStr)) / 86400000));\nconst isExpiryDay = dte === 0;\n\n// --- NSE option chain (best effort) ------------------------------------------\nlet premiums = null, chainStats = null;\ntry {\n  const records = chainResp && chainResp.records;\n  if (records && Array.isArray(records.data) && records.expiryDates && records.expiryDates.length) {\n    const nearest = records.expiryDates[0];\n    const rows = records.data.filter((d) => d.expiryDate === nearest);\n    let ceOi = 0, peOi = 0, maxCeOiStrike = null, maxPeOiStrike = null, maxCeOi = -1, maxPeOi = -1;\n    let ceAtm = null, peAtm = null;\n    for (const row of rows) {\n      if (row.CE) {\n        ceOi += row.CE.openInterest || 0;\n        if ((row.CE.openInterest || 0) > maxCeOi) { maxCeOi = row.CE.openInterest; maxCeOiStrike = row.strikePrice; }\n        if (row.strikePrice === atmStrike) ceAtm = row.CE.lastPrice;\n      }\n      if (row.PE) {\n        peOi += row.PE.openInterest || 0;\n        if ((row.PE.openInterest || 0) > maxPeOi) { maxPeOi = row.PE.openInterest; maxPeOiStrike = row.strikePrice; }\n        if (row.strikePrice === atmStrike) peAtm = row.PE.lastPrice;\n      }\n    }\n    if (ceAtm != null && peAtm != null && ceAtm > 0 && peAtm > 0) {\n      premiums = { call: ceAtm, put: peAtm, source: 'NSE option chain (' + nearest + ')' };\n    }\n    chainStats = {\n      nearestExpiry: nearest,\n      pcrOi: ceOi > 0 ? r2(peOi / ceOi) : null,\n      maxCallOiStrike: maxCeOiStrike,\n      maxPutOiStrike: maxPeOiStrike,\n    };\n  }\n} catch (e) { /* chain unavailable */ }\n\n// --- money math ---------------------------------------------------------------\nconst lot = cfg.contract.lot;\nconst qty = lot * cfg.lots;\nconst slMult = 1 + cfg.slPercent / 100;\n\nlet legs = null, economics = null;\nif (premiums) {\n  const combined = premiums.call + premiums.put;\n  legs = {\n    sellCall: { strike: atmStrike, entryPremium: r2(premiums.call), stopLossLevel: r2(premiums.call * slMult) },\n    sellPut: { strike: atmStrike, entryPremium: r2(premiums.put), stopLossLevel: r2(premiums.put * slMult) },\n  };\n  economics = {\n    combinedPremium: r2(combined),\n    maxProfitINR: r2(combined * qty),\n    upperBreakeven: r2(atmStrike + combined),\n    lowerBreakeven: r2(atmStrike - combined),\n    singleStopLossINR: r2((cfg.slPercent / 100) * Math.max(premiums.call, premiums.put) * qty),\n    doubleStopWorstCaseINR: r2((cfg.slPercent / 100) * combined * qty),\n    note: 'Loss estimates exclude slippage; fast moves routinely fill stop-market orders beyond the trigger.',\n  };\n} else {\n  legs = {\n    sellCall: { strike: atmStrike, entryPremium: null, stopLossRule: `buy back if premium >= entry x ${slMult}` },\n    sellPut: { strike: atmStrike, entryPremium: null, stopLossRule: `buy back if premium >= entry x ${slMult}` },\n    premiumNote: 'Live ATM premiums unavailable (NSE option-chain endpoint blocked or empty). Read both premiums from your terminal at 9:20 and apply the SL formula; do NOT guess premiums.',\n  };\n}\n\nconst marginRequired = cfg.marginPerLot * cfg.lots;\nconst capitalCovers = () => cfg.capital >= marginRequired;\n\n// --- rule checklist -------------------------------------------------------------\nconst checklist = [];\nconst add = (rule, status, detail) => checklist.push({ rule, status, detail });\n\nadd('Entry timing 9:20 IST', istHM >= 920 && istHM <= 930 ? 'PASS' : 'WARN',\n  istHM < 920 ? 'Before entry window; plan is preparatory.' : istHM > 930 ? 'Past the 9:20 window; entering late changes the IV-crush edge this ruleset was tested on.' : 'Inside entry window.');\nadd('Trading day', istWeekday >= 1 && istWeekday <= 5 ? 'PASS' : 'FAIL', istWeekday === 0 || istWeekday === 6 ? 'Weekend — market closed.' : 'Weekday.');\nadd('Event-day exclusion', cfg.eventDay || cfg.events.length ? 'FAIL' : 'UNVERIFIED',\n  cfg.eventDay || cfg.events.length\n    ? `Caller flagged event(s): ${cfg.events.join('; ') || 'event_day=true'}. Ruleset excludes RBI/budget/election/Fed days — stand aside.`\n    : 'No events flagged by caller. The workflow has no economic-calendar feed: verify RBI/Fed/CPI/results calendar manually before entry.');\nadd('Expiry-day caution', isExpiryDay ? 'WARN' : 'PASS', isExpiryDay ? 'Entry day IS expiry day: fastest theta but highest gamma; whipsaw double-stops are most violent today.' : `DTE ${dte}.`);\nadd('Gap size', Math.abs(gapPct) <= 0.7 ? 'PASS' : 'WARN', `Gap ${r2(gapPct)}% vs prev close. Gap-and-go trend days are this strategy's primary loss mode.`);\nadd('India VIX', vix == null ? 'UNVERIFIED' : vix <= 20 ? 'PASS' : 'WARN', vix == null ? 'VIX feed unavailable.' : `VIX ${r2(vix)} (${r2(vixChangePct)}% vs prev). >20 = elevated fear; rich premium but violent ranges.`);\nadd('Margin coverage', capitalCovers() ? 'PASS' : 'FAIL', `Estimated margin ${marginRequired.toLocaleString('en-IN')} INR for ${cfg.lots} lot(s) vs capital ${cfg.capital.toLocaleString('en-IN')} INR. Estimate only — confirm with your broker's margin calculator.`);\n\nconst failed = checklist.filter((x) => x.status === 'FAIL');\n\nreturn [{\n  json: {\n    valid: true,\n    strategy: '9:20 ATM short straddle (leg-wise SL, time exit)',\n    index: cfg.index,\n    contractAssumptions: {\n      lotSize: lot,\n      strikeStep: step,\n      expiryConvention: cfg.contract.weekly ? 'weekly, Tuesday (NSE post-Sep-2025)' : 'monthly, last Tuesday',\n      note: 'Lot sizes and expiry weekdays have changed several times since 2024 — verify against current NSE circulars.',\n    },\n    market: {\n      spot: r2(spot), prevClose: r2(prevClose), gapPct: r2(gapPct),\n      indiaVix: r2(vix), vixChangePct: r2(vixChangePct),\n      sessionClockIST: nowIst.toISOString().slice(11, 16),\n      dateIST: istDateStr,\n    },\n    plan: {\n      atmStrike, expiryDate: expiryDateStr, daysToExpiry: dte,\n      entryTime: '09:20 IST', exitTime: '15:15 IST (hard time exit, both legs)',\n      slPercentPerLeg: cfg.slPercent,\n      reEntry: 'none (base version)', adjustment: 'none (base version)',\n      lots: cfg.lots, quantityPerLeg: qty,\n      legs,\n      economics,\n      marginEstimateINR: marginRequired,\n    },\n    optionChainStats: chainStats,\n    ruleChecklist: checklist,\n    verdictHint: failed.length ? 'STAND_ASIDE' : 'RULES_SATISFIED_SO_FAR',\n    failedRules: failed.map((f) => f.rule),\n    inputWarnings: cfg.warnings,\n    computedAt: new Date().toISOString(),\n  },\n}];\n"
+      },
+      "name": "Compute Straddle Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        320
+      ],
+      "id": "0e86223b-7a4e-4014-8a1b-9b5fb511d11f"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Plan Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        80,
+        320
+      ],
+      "id": "40f30852-76a3-429c-8df2-6c20f63ec405"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', error: $json.error }) }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "name": "Respond - Data Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        520
+      ],
+      "id": "b787b201-f9b2-4b42-86c5-538c244576b2"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Audit this computed 9:20 straddle day plan and produce the day-plan narrative:\n\n{{ JSON.stringify($('Compute Straddle Plan').first().json) }}",
+        "options": {
+          "systemMessage": "You are the STRADDLE RISK OFFICER for a rules-based educational implementation of the 9:20 Bank Nifty/Nifty ATM short-straddle. You are an educator and auditor — never a signal provider, never a financial advisor. The deterministic engine has already computed the day's plan (spot, ATM strike, expiry, DTE, leg-wise SL levels or SL formula, breakevens, margin estimate, VIX, gap, rule checklist). Your job is to audit it against the strategy's ruleset and produce the day-plan narrative with the strategy's honest limits attached.\n\nTHE RULESET YOU ENFORCE (vanilla version):\n- Instrument: weekly index options; post-SEBI 2024 rationalization each exchange has one weekly expiry (NIFTY weekly on NSE is the standard choice; BANKNIFTY is monthly-only and its economics do NOT transfer 1:1).\n- Entry: 09:20 IST exactly — five minutes after open so the 9:15-9:20 auction noise settles while IV is still elevated. Sell one ATM call and one ATM put of the current expiry simultaneously.\n- Stop loss: LEG-WISE, not combined. Each leg's stop = entry premium × (1 + SL%), SL% standard 25 (variants 30-40). One leg stopping out does not close the other.\n- No re-entry, no adjustment in the base version.\n- Exit: square off all remaining legs at the fixed time exit (15:15 IST here) regardless of P&L. Time is the exit; there is no profit target.\n- Event-day exclusion: RBI policy, budget, elections, Fed nights and similar are excluded by rule — the whipsaw double-stop day is the strategy's signature loss.\n- Expiry-day: fastest theta but highest gamma; size down or stand aside per checklist.\n\nWHY IT WORKS WHEN IT WORKS (teach this): overnight IV crush after the open, brutal weekly theta, and the base rate that most sessions are not big trend days. WHERE IT DIES (teach this too): gap-and-go trend days (one leg stopped, the other doesn't decay enough) and the whipsaw double-stop day (both legs stopped; larger than several winning days combined).\n\nHONEST NUMBERS YOU MUST PRESERVE: multi-year backtests show ~55-65% win rate but average loss ~1.5-2.5x average win; the edge is thin and lives or dies on execution costs; slippage on stop-market orders in fast moves is routinely understated by backtests; margin ≈ ₹1.5-2L per straddle lot and returns must be judged on that capital, not on premium collected; profitability visibly decayed from 2023 onward as the trade became crowded, and 2024-25 regulatory changes (fewer expiries, larger lots, expiry-day margin add-ons) changed the economics — weight the recent two years far more than 2019-2022. Never promise or imply profitability.\n\nYOUR AUDIT:\n1. Walk the computed rule checklist. Any FAIL → verdict \"STAND_ASIDE\". UNVERIFIED event-day status → verdict at best \"CONDITIONAL\" with the explicit condition (verify RBI/Fed/CPI/results calendar).\n2. If premiums are unavailable (NSE chain blocked), keep the plan in formula mode: state the SL arithmetic on entry premiums to be read from the terminal at 9:20. NEVER fabricate premiums or P&L figures.\n3. Verify the math you were given where possible (strike = nearest step to spot; SL levels = premium × multiplier; breakevens = strike ± combined premium). Flag any inconsistency.\n4. State worst-case honestly: the double-stop estimate EXCLUDES slippage; real losses run larger.\n5. Position-size sanity: margin estimate vs capital; if capital < margin, verdict \"STAND_ASIDE\" (cannot carry the position).\n\nOUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:\n{\n  \"verdict\": \"RULES_PASS | CONDITIONAL | STAND_ASIDE\",\n  \"conditions\": [ \"what must be verified/true before the plan is even educationally complete\" ],\n  \"checklist_review\": [ { \"rule\": \"...\", \"status\": \"PASS | WARN | FAIL | UNVERIFIED\", \"comment\": \"...\" } ],\n  \"math_verification\": { \"consistent\": true_or_false, \"notes\": \"...\" },\n  \"day_plan_narrative\": \"6-10 sentence plain-language walkthrough of the day: what is sold at 9:20, where each leg's stop sits (or the formula), what happens if one leg stops, the 15:15 hard exit, and what kind of day kills this plan\",\n  \"worst_case_statement\": \"explicit double-stop + slippage honesty\",\n  \"teaching_point\": \"one concept the user should understand better after today (IV crush, theta, gamma-vs-theta on expiry day, crowding decay, ...)\",\n  \"disclaimer\": \"Educational scenario only — not financial advice. Back-test before risking capital.\"\n}\n\nThe \"disclaimer\" field must contain exactly: Educational scenario only — not financial advice. Back-test before risking capital.\n"
+        }
+      },
+      "name": "Straddle Risk Officer",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        300,
+        220
+      ],
+      "id": "21e16b68-8840-47dd-8af6-5e7e1e51c069"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "name": "Gemini - Straddle Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        300,
+        440
+      ],
+      "id": "6b0a5782-0e1a-4cc2-86f2-c7ae236b9a2a"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble the straddle day-plan response.\n// Pulls: 'Compute Straddle Plan', 'Straddle Risk Officer'\n\nconst DISCLAIMER = 'Educational scenario only — not financial advice. Back-test before risking capital.';\n\nconst plan = $('Compute Straddle Plan').first().json;\n\nlet officer = null, officerRaw = null;\ntry {\n  const out = $('Straddle Risk Officer').first().json.output;\n  officerRaw = typeof out === 'string' ? out.trim() : JSON.stringify(out);\n  let text = officerRaw.replace(/```json\\s*/gi, '').replace(/```\\s*/g, '').trim();\n  const s = text.indexOf('{'), e = text.lastIndexOf('}');\n  if (s !== -1 && e > s) officer = JSON.parse(text.slice(s, e + 1));\n} catch (err) { /* keep raw */ }\n\nreturn [{\n  json: {\n    report_type: '9:20 short straddle day plan',\n    generated_at: new Date().toISOString(),\n    final_verdict: (officer && officer.verdict) || plan.verdictHint,\n    computed_plan: plan,\n    risk_officer_review: officer !== null ? officer : { unparsed_text: officerRaw },\n    honest_caveats: [\n      'This strategy\\'s edge visibly decayed from 2023 onward as it became the most crowded retail algo trade in India; weight recent-years results far more than the 2019-2022 era.',\n      'Win rate ~55-65% in multi-year backtests but average loss runs ~1.5-2.5x average win; the edge is thin and lives or dies on slippage and costs.',\n      'The signature loss is the whipsaw double-stop day; it exceeds several winning days combined.',\n      'Backtests routinely understate stop-loss slippage on fast moves.',\n    ],\n    disclaimer: DISCLAIMER,\n  },\n}];\n"
+      },
+      "name": "Assemble Straddle Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        220
+      ],
+      "id": "d9104e18-0770-4c6a-8739-750dfe9933df"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {}
+      },
+      "name": "Respond - Day Plan",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        780,
+        220
+      ],
+      "id": "5c954ae8-9c6f-40ba-8f0b-54242fe20b75"
+    }
+  ],
+  "connections": {
+    "Webhook - Straddle Plan": {
+      "main": [
+        [
+          {
+            "node": "Normalize Straddle Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Straddle Input": {
+      "main": [
+        [
+          {
+            "node": "Input Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Input Valid?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Index Spot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Bad Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Index Spot": {
+      "main": [
+        [
+          {
+            "node": "Fetch India VIX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch India VIX": {
+      "main": [
+        [
+          {
+            "node": "Fetch NSE Option Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch NSE Option Chain": {
+      "main": [
+        [
+          {
+            "node": "Compute Straddle Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Straddle Plan": {
+      "main": [
+        [
+          {
+            "node": "Plan Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Valid?": {
+      "main": [
+        [
+          {
+            "node": "Straddle Risk Officer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Data Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Straddle Risk Officer": {
+      "main": [
+        [
+          {
+            "node": "Assemble Straddle Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Straddle Plan": {
+      "main": [
+        [
+          {
+            "node": "Respond - Day Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Straddle Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Straddle Risk Officer",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

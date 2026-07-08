@@ -1,0 +1,722 @@
+{
+  "name": "01 — AI Stock Analysis Agent (NSE/BSE, SMC + OODA)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 01 — AI Stock Analysis Agent (NSE/BSE)\n\n**Setup (one time):**\n1. Create a free Gemini API key at aistudio.google.com\n2. Open any Gemini model node below → Credential → create **Google Gemini(PaLM) Api** credential with that key\n3. Assign the same credential to all four Gemini nodes\n4. Activate the workflow\n\n**Call it:**\n```\nPOST /webhook/analyze-stock\n{ \"symbol\": \"RELIANCE\", \"exchange\": \"NSE\",\n  \"capital\": 500000, \"risk_percent\": 1 }\n```\nIndices: NIFTY, BANKNIFTY, SENSEX. BSE stocks: `\"exchange\": \"BSE\"`.",
+        "width": 420,
+        "height": 360,
+        "color": 4
+      },
+      "name": "Note - Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1720,
+        -80
+      ],
+      "id": "872db484-51ac-45c6-86ce-e16e29bda60f"
+    },
+    {
+      "parameters": {
+        "content": "## Pipeline\nWebhook → validate → Yahoo OHLCV (daily 1y + 15m 5d) →\n**deterministic indicator & SMC engine** (swings, body-close BOS/CHoCH,\nliquidity pools, FVGs, premium/discount, S/R zones, EMA/RSI/MACD/VWAP/ATR)\n→ Google News RSS → 4 sequential AI agents →\nstructured JSON report.\n\nAgents classify and plan; **they never invent price levels** —\nevery level is computed upstream.",
+        "width": 400,
+        "height": 260,
+        "color": 5
+      },
+      "name": "Note - Pipeline",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1260,
+        -80
+      ],
+      "id": "df8f8afd-75a5-4622-8c84-10c973aa9be5"
+    },
+    {
+      "parameters": {
+        "content": "## The four agents\n1. **SMC Structure Analyst** — bias, structure map, liquidity map, zone grades (course modules 1-4)\n2. **News & Context Analyst** — OODA Observe/Orient, catalysts, priced-in check, sector playbook\n3. **Trade Plan Strategist** — tests all six Module-6 entry models; \"stand aside\" is a valid output\n4. **Risk Manager** — Module 7 audit with veto; recomputes sizing math",
+        "width": 420,
+        "height": 240,
+        "color": 6
+      },
+      "name": "Note - Agents",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -260,
+        -80
+      ],
+      "id": "b80bad91-a2b1-455c-81d9-cce4edacaff6"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "analyze-stock",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook - Analyze Stock",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1680,
+        340
+      ],
+      "id": "63214d5e-2136-4ffd-8d1b-e81e73b03430",
+      "webhookId": "a546233c-798f-4dd9-83e0-086b5e99e699"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize & validate the incoming webhook request.\n// Accepts JSON body or query params: { symbol, exchange, capital, risk_percent }\n// Emits one item: { valid, error?, symbol, yahooSymbol, exchange, isIndex,\n//                   capital, riskPercent, riskAmount, newsQuery, warnings[] }\n\nconst req = $input.first().json;\nconst body = req.body && typeof req.body === 'object' ? req.body : {};\nconst query = req.query && typeof req.query === 'object' ? req.query : {};\nconst pick = (k) => (body[k] !== undefined ? body[k] : query[k]);\n\nconst warnings = [];\n\n// --- symbol ---------------------------------------------------------------\nlet raw = pick('symbol');\nif (raw === undefined || raw === null || String(raw).trim() === '') {\n  return [{ json: { valid: false, error: \"Missing required field 'symbol'. POST JSON like {\\\"symbol\\\": \\\"RELIANCE\\\"} (NSE ticker, BSE ticker with exchange=BSE, or NIFTY / BANKNIFTY / SENSEX).\" } }];\n}\nlet symbol = String(raw).trim().toUpperCase();\n\n// --- exchange -------------------------------------------------------------\nlet exchange = String(pick('exchange') || 'NSE').trim().toUpperCase();\nif (symbol.endsWith('.NS')) { symbol = symbol.slice(0, -3); exchange = 'NSE'; }\nif (symbol.endsWith('.BO')) { symbol = symbol.slice(0, -3); exchange = 'BSE'; }\nif (exchange !== 'NSE' && exchange !== 'BSE') {\n  return [{ json: { valid: false, error: \"Field 'exchange' must be 'NSE' or 'BSE' (default NSE).\" } }];\n}\n\nif (!/^[A-Z0-9&\\-]{1,25}$/.test(symbol)) {\n  return [{ json: { valid: false, error: `Symbol '${symbol}' contains unsupported characters. Use the plain NSE/BSE ticker, e.g. RELIANCE, TCS, M&M, BAJAJ-AUTO.` } }];\n}\n\n// --- index mapping (Yahoo Finance symbols) ---------------------------------\nconst INDEX_MAP = {\n  NIFTY: '^NSEI', NIFTY50: '^NSEI', 'NIFTY-50': '^NSEI',\n  BANKNIFTY: '^NSEBANK', NIFTYBANK: '^NSEBANK',\n  SENSEX: '^BSESN',\n  INDIAVIX: '^INDIAVIX', VIX: '^INDIAVIX',\n};\nconst isIndex = Object.prototype.hasOwnProperty.call(INDEX_MAP, symbol);\nconst yahooSymbol = isIndex\n  ? INDEX_MAP[symbol]\n  : symbol + (exchange === 'BSE' ? '.BO' : '.NS');\n\n// --- risk inputs (Module 7: risk per trade <= 1-2% of equity) ---------------\nlet capital = Number(pick('capital'));\nif (!Number.isFinite(capital) || capital <= 0) {\n  capital = 100000;\n  warnings.push('No valid capital supplied; defaulting to INR 100,000 for position-sizing examples.');\n}\nlet riskPercent = Number(pick('risk_percent'));\nif (!Number.isFinite(riskPercent) || riskPercent <= 0) {\n  riskPercent = 1;\n  warnings.push('No valid risk_percent supplied; defaulting to 1% per Module 7.');\n}\nif (riskPercent > 2) {\n  warnings.push(`Requested risk ${riskPercent}% exceeds the Module 7 hard cap; clamped to 2%.`);\n  riskPercent = 2;\n}\n\nconst companyHint = isIndex ? symbol : symbol.replace(/-/g, ' ');\nconst newsQuery = isIndex\n  ? `${companyHint} index market outlook India`\n  : `\"${companyHint}\" stock NSE OR BSE India`;\n\nreturn [{\n  json: {\n    valid: true,\n    symbol,\n    exchange: isIndex ? 'INDEX' : exchange,\n    isIndex,\n    yahooSymbol,\n    capital,\n    riskPercent,\n    riskAmount: Math.round(capital * riskPercent) / 100,\n    newsQuery,\n    warnings,\n    requestedAt: new Date().toISOString(),\n  },\n}];\n"
+      },
+      "name": "Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1460,
+        340
+      ],
+      "id": "651a8ce8-a081-45fa-8bb9-f218a1b8e84a"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1240,
+        340
+      ],
+      "id": "17f1fb95-e68f-4138-8b04-73a1825648de"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', error: $json.error }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "name": "Respond - Bad Request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1020,
+        560
+      ],
+      "id": "b93ef43d-1d54-42a3-8955-3e31891ea907"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ encodeURIComponent($json.yahooSymbol) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "1y"
+            },
+            {
+              "name": "interval",
+              "value": "1d"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch Daily OHLCV",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1020,
+        240
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "687fa6fb-2c76-4fd9-85b6-dbfec4bcce52"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ encodeURIComponent($('Normalize Input').first().json.yahooSymbol) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "5d"
+            },
+            {
+              "name": "interval",
+              "value": "15m"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch Intraday 15m",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -800,
+        240
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "5766918e-b460-414f-8744-524e40cdc584"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// INDICATOR & SMC STRUCTURE ENGINE\n// Deterministic computation layer: everything the AI agents reason about is\n// computed here from raw Yahoo Finance OHLCV so the agents never invent\n// price levels. Course conventions implemented:\n//   - 3-candle swing points (1.2), 5-candle \"major\" swings for dealing range\n//   - body-close BOS / CHoCH structure walk (1.4, 1.5)\n//   - equal highs/lows liquidity pools (2.3)\n//   - fair value gaps + mitigation state (3.3)\n//   - dealing range, equilibrium, premium/discount, fib pocket (4.1-4.3)\n//   - S/R zones from swing clustering, zones-not-lines\n// Inputs (by node name): 'Fetch Daily OHLCV', 'Fetch Intraday 15m',\n//                        'Normalize Input'\n// ============================================================================\n\nconst cfg = $('Normalize Input').first().json;\nconst dailyResp = $('Fetch Daily OHLCV').first().json;\nconst intraResp = $('Fetch Intraday 15m').first().json;\n\n// ---------------------------------------------------------------- helpers --\nconst r2 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);\nconst r4 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);\n\nfunction parseChart(resp) {\n  try {\n    const r = resp && resp.chart && resp.chart.result && resp.chart.result[0];\n    if (!r || !Array.isArray(r.timestamp)) return null;\n    const q = r.indicators && r.indicators.quote && r.indicators.quote[0];\n    if (!q) return null;\n    const bars = [];\n    for (let i = 0; i < r.timestamp.length; i++) {\n      const o = q.open[i], h = q.high[i], l = q.low[i], c = q.close[i];\n      if (o == null || h == null || l == null || c == null) continue;\n      bars.push({ t: r.timestamp[i], o, h, l, c, v: q.volume && q.volume[i] != null ? q.volume[i] : 0 });\n    }\n    return bars.length ? { meta: r.meta || {}, bars } : null;\n  } catch (e) {\n    return null;\n  }\n}\n\nfunction emaArray(values, period) {\n  if (values.length < period) return [];\n  const k = 2 / (period + 1);\n  const out = new Array(values.length).fill(null);\n  let seed = 0;\n  for (let i = 0; i < period; i++) seed += values[i];\n  seed /= period;\n  out[period - 1] = seed;\n  for (let i = period; i < values.length; i++) out[i] = (values[i] - out[i - 1]) * k + out[i - 1];\n  return out;\n}\nconst emaLast = (values, period) => { const a = emaArray(values, period); return a.length ? a[a.length - 1] : null; };\n\nfunction rsiWilder(values, period) {\n  if (values.length < period + 1) return null;\n  let gain = 0, loss = 0;\n  for (let i = 1; i <= period; i++) {\n    const d = values[i] - values[i - 1];\n    if (d >= 0) gain += d; else loss -= d;\n  }\n  gain /= period; loss /= period;\n  for (let i = period + 1; i < values.length; i++) {\n    const d = values[i] - values[i - 1];\n    gain = (gain * (period - 1) + Math.max(d, 0)) / period;\n    loss = (loss * (period - 1) + Math.max(-d, 0)) / period;\n  }\n  if (loss === 0) return 100;\n  return 100 - 100 / (1 + gain / loss);\n}\n\nfunction atrWilder(bars, period) {\n  if (bars.length < period + 1) return null;\n  const trs = [];\n  for (let i = 1; i < bars.length; i++) {\n    const b = bars[i], p = bars[i - 1];\n    trs.push(Math.max(b.h - b.l, Math.abs(b.h - p.c), Math.abs(b.l - p.c)));\n  }\n  let atr = 0;\n  for (let i = 0; i < period; i++) atr += trs[i];\n  atr /= period;\n  for (let i = period; i < trs.length; i++) atr = (atr * (period - 1) + trs[i]) / period;\n  return atr;\n}\n\nfunction macdCalc(values) {\n  if (values.length < 35) return null;\n  const e12 = emaArray(values, 12), e26 = emaArray(values, 26);\n  const macdSeries = [];\n  for (let i = 25; i < values.length; i++) macdSeries.push(e12[i] - e26[i]);\n  const sig = emaArray(macdSeries, 9);\n  const m = macdSeries[macdSeries.length - 1];\n  const s = sig.length ? sig[sig.length - 1] : null;\n  if (s === null) return null;\n  return { macd: m, signal: s, hist: m - s, state: m > s ? 'bullish-cross-held' : 'bearish-cross-held' };\n}\n\n// Swing points, k=1 => 3-candle rule (1.2); k=2 => stricter 5-candle filter.\nfunction swingPoints(bars, k) {\n  const highs = [], lows = [];\n  for (let i = k; i < bars.length - k; i++) {\n    let isH = true, isL = true;\n    for (let j = 1; j <= k; j++) {\n      if (!(bars[i].h > bars[i - j].h && bars[i].h > bars[i + j].h)) isH = false;\n      if (!(bars[i].l < bars[i - j].l && bars[i].l < bars[i + j].l)) isL = false;\n    }\n    if (isH) highs.push({ i, t: bars[i].t, price: bars[i].h });\n    if (isL) lows.push({ i, t: bars[i].t, price: bars[i].l });\n  }\n  return { highs, lows };\n}\n\n// Body-close structure walk (1.4/1.5): BOS = body close with trend beyond the\n// last confirmed swing; CHoCH = first body close against the trend beyond the\n// last confirmed opposite swing. Wick-throughs that close back inside are NOT\n// breaks (they are sweeps) because only closes are compared.\nfunction structureWalk(bars, sw) {\n  const events = [];\n  let lastHigh = null, lastLow = null, trend = 'none';\n  const highIdx = new Map(sw.highs.map((s) => [s.i, s]));\n  const lowIdx = new Map(sw.lows.map((s) => [s.i, s]));\n  // a swing at index i is only confirmed k bars later; with k=1 confirmation is i+1\n  for (let i = 0; i < bars.length; i++) {\n    if (highIdx.has(i - 1)) lastHigh = highIdx.get(i - 1);\n    if (lowIdx.has(i - 1)) lastLow = lowIdx.get(i - 1);\n    const close = bars[i].c;\n    if (lastHigh && close > lastHigh.price) {\n      const type = trend === 'down' ? 'CHoCH-bullish' : 'BOS-bullish';\n      events.push({ type, level: lastHigh.price, i, t: bars[i].t });\n      trend = 'up';\n      lastHigh = null; // wait for a fresh swing high to form\n    } else if (lastLow && close < lastLow.price) {\n      const type = trend === 'up' ? 'CHoCH-bearish' : 'BOS-bearish';\n      events.push({ type, level: lastLow.price, i, t: bars[i].t });\n      trend = 'down';\n      lastLow = null;\n    }\n  }\n  return { events, trend, protectedHigh: lastHigh ? lastHigh.price : null, protectedLow: lastLow ? lastLow.price : null };\n}\n\nfunction regimeFromSwings(sw) {\n  const hs = sw.highs.slice(-3), ls = sw.lows.slice(-3);\n  if (hs.length < 2 || ls.length < 2) return 'insufficient-data';\n  const hh = hs[hs.length - 1].price > hs[hs.length - 2].price;\n  const hl = ls[ls.length - 1].price > ls[ls.length - 2].price;\n  if (hh && hl) return 'uptrend (HH+HL)';\n  if (!hh && !hl) return 'downtrend (LH+LL)';\n  return 'range / transitional';\n}\n\n// Equal highs/lows: resting liquidity pools (2.3).\nfunction equalLevels(points, tolPct, kind) {\n  const out = [];\n  const sorted = [...points].sort((a, b) => a.price - b.price);\n  let cluster = [];\n  const flush = () => {\n    if (cluster.length >= 2) {\n      const avg = cluster.reduce((s, p) => s + p.price, 0) / cluster.length;\n      out.push({ kind, price: r2(avg), touches: cluster.length });\n    }\n    cluster = [];\n  };\n  for (const p of sorted) {\n    if (!cluster.length || (p.price - cluster[0].price) / cluster[0].price <= tolPct / 100) cluster.push(p);\n    else { flush(); cluster = [p]; }\n  }\n  flush();\n  return out;\n}\n\n// Fair value gaps (3.3) with mitigation state.\nfunction findFvgs(bars, lookback, refPrice, maxDistPct) {\n  const out = [];\n  const start = Math.max(2, bars.length - lookback);\n  for (let i = start; i < bars.length; i++) {\n    const c1 = bars[i - 2], c3 = bars[i];\n    let gap = null;\n    if (c3.l > c1.h) gap = { dir: 'bullish', top: c3.l, bottom: c1.h };\n    else if (c3.h < c1.l) gap = { dir: 'bearish', top: c1.l, bottom: c3.h };\n    if (!gap) continue;\n    let filled = false, touched = false;\n    for (let j = i + 1; j < bars.length; j++) {\n      if (gap.dir === 'bullish') {\n        if (bars[j].l <= gap.top) touched = true;\n        if (bars[j].l <= gap.bottom) { filled = true; break; }\n      } else {\n        if (bars[j].h >= gap.bottom) touched = true;\n        if (bars[j].h >= gap.top) { filled = true; break; }\n      }\n    }\n    if (filled) continue; // fully mitigated: dead as fresh POI (3.4)\n    const mid = (gap.top + gap.bottom) / 2;\n    if (Math.abs(mid - refPrice) / refPrice * 100 > maxDistPct) continue;\n    out.push({ dir: gap.dir, top: r2(gap.top), bottom: r2(gap.bottom), state: touched ? 'partially-mitigated' : 'unmitigated', t: bars[i].t });\n  }\n  return out.slice(-6);\n}\n\n// Dealing range (4.1): anchored on the most recent 5-candle major swings and\n// extended to the live extreme of the current leg, so a fresh breakout reads\n// as extreme premium/discount instead of \"outside the range\".\nfunction dealingRange(bars, price) {\n  const sw = swingPoints(bars, 2);\n  if (!sw.highs.length || !sw.lows.length) return null;\n  const h = sw.highs[sw.highs.length - 1], l = sw.lows[sw.lows.length - 1];\n  let hi = h.price, hiIdx = h.i, lo = l.price, loIdx = l.i;\n  for (let i = Math.min(h.i, l.i); i < bars.length; i++) {\n    if (bars[i].h > hi) { hi = bars[i].h; hiIdx = i; }\n    if (bars[i].l < lo) { lo = bars[i].l; loIdx = i; }\n  }\n  if (hi <= lo) return null;\n  const eq = (hi + lo) / 2;\n  const pos = Math.max(0, Math.min(1, (price - lo) / (hi - lo)));\n  const legUp = loIdx < hiIdx; // range extreme made last = impulse direction\n  const fib = (p) => (legUp ? hi - (hi - lo) * p : lo + (hi - lo) * p);\n  return {\n    rangeHigh: r2(hi), rangeLow: r2(lo), equilibrium: r2(eq),\n    position: r4(pos), zone: pos > 0.5 ? 'premium' : 'discount',\n    lastImpulse: legUp ? 'up' : 'down',\n    retracements: { '38.2%': r2(fib(0.382)), '50%': r2(fib(0.5)), '61.8%': r2(fib(0.618)), '78.6%': r2(fib(0.786)) },\n  };\n}\n\n// S/R zones by clustering swing prices; zones not lines.\nfunction srZones(sw, price, tolPct) {\n  const pts = [...sw.highs, ...sw.lows];\n  const sorted = pts.map((p) => p.price).sort((a, b) => a - b);\n  const zones = [];\n  let cluster = [];\n  const flush = () => {\n    if (cluster.length) {\n      zones.push({ low: r2(Math.min(...cluster)), high: r2(Math.max(...cluster)), touches: cluster.length });\n    }\n    cluster = [];\n  };\n  for (const p of sorted) {\n    if (!cluster.length || (p - cluster[0]) / cluster[0] <= tolPct / 100) cluster.push(p);\n    else { flush(); cluster = [p]; }\n  }\n  flush();\n  const scored = zones.filter((z) => z.touches >= 2).sort((a, b) => b.touches - a.touches);\n  return {\n    above: scored.filter((z) => z.low > price).sort((a, b) => a.low - b.low).slice(0, 3),\n    below: scored.filter((z) => z.high < price).sort((a, b) => b.high - a.high).slice(0, 3),\n  };\n}\n\nconst istDate = (t, off) => new Date((t + off) * 1000).toISOString().slice(0, 10);\n\n// ------------------------------------------------------------------- main --\nconst daily = parseChart(dailyResp);\nif (!daily || daily.bars.length < 60) {\n  return [{ json: { valid: false, error: `Could not fetch usable daily OHLCV for '${cfg.yahooSymbol}' from Yahoo Finance. Check the symbol (NSE ticker without suffix, e.g. RELIANCE, or NIFTY / BANKNIFTY / SENSEX) and try again.` } }];\n}\nconst intra = parseChart(intraResp); // optional; degrade gracefully if absent\n\nconst off = Number(daily.meta.gmtoffset) || 19800; // IST fallback\nconst dBars = daily.bars;\nconst dCloses = dBars.map((b) => b.c);\nconst price = daily.meta.regularMarketPrice != null ? daily.meta.regularMarketPrice : dCloses[dCloses.length - 1];\nconst todayKey = istDate(Math.floor(Date.now() / 1000), off);\nconst lastIsToday = istDate(dBars[dBars.length - 1].t, off) === todayKey;\nconst prevDay = dBars.length >= 2 ? (lastIsToday ? dBars[dBars.length - 2] : dBars[dBars.length - 1]) : dBars[dBars.length - 1];\n\nconst dSwings = swingPoints(dBars, 1);\nconst dWalk = structureWalk(dBars, dSwings);\nconst lastEvents = dWalk.events.slice(-3).map((e) => ({ type: e.type, level: r2(e.level), date: istDate(e.t, off) }));\n\nconst vols = dBars.map((b) => b.v).filter((v) => v > 0);\nconst avgVol20 = vols.length >= 20 ? vols.slice(-21, -1).reduce((s, v) => s + v, 0) / 20 : null;\nconst lastVol = dBars[dBars.length - 1].v;\n\nconst yearBars = dBars.slice(-250);\nconst hi52 = Math.max(...yearBars.map((b) => b.h));\nconst lo52 = Math.min(...yearBars.map((b) => b.l));\n\nconst atr14 = atrWilder(dBars, 14);\nconst halfBars = dBars.slice(-130);\nconst eqHighs = equalLevels(dSwings.highs.filter((s) => s.i >= dBars.length - 130), 0.2, 'equal-highs (BSL)');\nconst eqLows = equalLevels(dSwings.lows.filter((s) => s.i >= dBars.length - 130), 0.2, 'equal-lows (SSL)');\n\nconst dailyBlock = {\n  regime: regimeFromSwings(dSwings),\n  structureTrend: dWalk.trend,\n  lastStructureEvents: lastEvents,\n  protectedHigh: r2(dWalk.protectedHigh),\n  protectedLow: r2(dWalk.protectedLow),\n  ema20: r2(emaLast(dCloses, 20)),\n  ema50: r2(emaLast(dCloses, 50)),\n  rsi14: r2(rsiWilder(dCloses, 14)),\n  atr14: r2(atr14),\n  recentSwingHighs: dSwings.highs.slice(-4).map((s) => ({ price: r2(s.price), date: istDate(s.t, off) })),\n  recentSwingLows: dSwings.lows.slice(-4).map((s) => ({ price: r2(s.price), date: istDate(s.t, off) })),\n  liquidityPools: [...eqHighs, ...eqLows],\n  fvgs: findFvgs(dBars, 120, price, 12),\n  dealingRange: dealingRange(halfBars, price),\n  srZones: srZones(dSwings, price, 0.6),\n};\n\n// ---------------------------------------------------------------- intraday --\nlet intraBlock = null;\nlet gapPct = null, openingRange = null;\nif (intra && intra.bars.length >= 30) {\n  const iBars = intra.bars;\n  const iCloses = iBars.map((b) => b.c);\n  const lastDayKey = istDate(iBars[iBars.length - 1].t, off);\n  const todayBars = iBars.filter((b) => istDate(b.t, off) === lastDayKey);\n  const priorBars = iBars.filter((b) => istDate(b.t, off) !== lastDayKey);\n\n  let pv = 0, vv = 0;\n  const vwapSeries = [];\n  for (const b of todayBars) {\n    const tp = (b.h + b.l + b.c) / 3;\n    pv += tp * b.v; vv += b.v;\n    vwapSeries.push(vv > 0 ? pv / vv : b.c);\n  }\n  const vwap = vwapSeries.length ? vwapSeries[vwapSeries.length - 1] : null;\n  const vwapPrev = vwapSeries.length > 4 ? vwapSeries[vwapSeries.length - 5] : null;\n\n  if (todayBars.length) {\n    openingRange = { high: r2(todayBars[0].h), low: r2(todayBars[0].l), window: '15m' };\n    const prevSessionClose = priorBars.length ? priorBars[priorBars.length - 1].c : prevDay.c;\n    gapPct = ((todayBars[0].o - prevSessionClose) / prevSessionClose) * 100;\n  }\n\n  const iSwings = swingPoints(iBars, 1);\n  const iWalk = structureWalk(iBars, iSwings);\n  const lastPx = iCloses[iCloses.length - 1];\n\n  intraBlock = {\n    sessionDate: lastDayKey,\n    regime: regimeFromSwings(iSwings),\n    structureTrend: iWalk.trend,\n    lastStructureEvents: iWalk.events.slice(-3).map((e) => ({ type: e.type, level: r2(e.level), date: istDate(e.t, off) })),\n    ema9: r2(emaLast(iCloses, 9)),\n    ema20: r2(emaLast(iCloses, 20)),\n    ema50: r2(emaLast(iCloses, 50)),\n    rsi14: r2(rsiWilder(iCloses, 14)),\n    macd: (() => { const m = macdCalc(iCloses); return m ? { macd: r2(m.macd), signal: r2(m.signal), hist: r2(m.hist), state: m.state } : null; })(),\n    vwap: r2(vwap),\n    priceVsVwap: vwap ? (lastPx > vwap ? 'above' : 'below') : null,\n    vwapSlope: vwap && vwapPrev ? (vwap > vwapPrev ? 'rising' : 'falling') : null,\n    openingRange,\n    fvgs: findFvgs(iBars, 80, lastPx, 4),\n  };\n}\n\n// ------------------------------------------------------------------ output --\nconst stopHint = atr14 ? 1.5 * atr14 : null;\nconst summary = {\n  valid: true,\n  instrument: {\n    symbol: cfg.symbol, exchange: cfg.exchange, yahooSymbol: cfg.yahooSymbol,\n    name: daily.meta.longName || daily.meta.shortName || cfg.symbol,\n    currency: daily.meta.currency || 'INR',\n    dataNote: 'Yahoo Finance data; quotes may be delayed ~15 minutes. All levels computed, not invented.',\n  },\n  quote: {\n    price: r2(price),\n    prevClose: r2(prevDay.c),\n    prevDayHigh: r2(prevDay.h),\n    prevDayLow: r2(prevDay.l),\n    dayChangePct: r2(((price - prevDay.c) / prevDay.c) * 100),\n    gapPct: r2(gapPct),\n    high52w: r2(hi52),\n    low52w: r2(lo52),\n    avgVolume20d: avgVol20 ? Math.round(avgVol20) : null,\n    lastVolume: lastVol || null,\n    volumeRatio: avgVol20 && lastVol ? r2(lastVol / avgVol20) : null,\n  },\n  daily: dailyBlock,\n  intraday15m: intraBlock,\n  risk: {\n    capital: cfg.capital,\n    riskPercent: cfg.riskPercent,\n    riskAmountINR: cfg.riskAmount,\n    atrStopHintPoints: r2(stopHint),\n    sizeExampleShares: stopHint ? Math.floor(cfg.riskAmount / stopHint) : null,\n    sizingFormula: 'shares = floor((capital * risk%) / stopDistance)',\n  },\n  inputWarnings: cfg.warnings || [],\n  computedAt: new Date().toISOString(),\n};\n\nreturn [{ json: summary }];\n"
+      },
+      "name": "Compute Indicators & SMC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -580,
+        240
+      ],
+      "id": "74336dd7-b12e-4368-8077-11302b039350"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Data Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -360,
+        240
+      ],
+      "id": "5e8e57aa-f499-4902-8ba9-82d6488f9a48"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', error: $json.error }) }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "name": "Respond - Data Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -140,
+        460
+      ],
+      "id": "7933e291-fcee-435c-853e-06ed1ce935a4"
+    },
+    {
+      "parameters": {
+        "url": "=https://news.google.com/rss/search?q={{ encodeURIComponent($('Normalize Input').first().json.newsQuery) }}&hl=en-IN&gl=IN&ceid=IN:en",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          }
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch News RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -140,
+        140
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "22ed716f-9661-4bd9-8980-367ce7f5eb11"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse a Google News RSS payload (XML string) into a compact headline list.\n// Upstream node must be named 'Fetch News RSS' and return the raw XML in\n// json.data (responseFormat: text). Degrades to an empty list on any failure\n// so the pipeline never dies because news is unavailable.\n\nconst item = $input.first().json;\nconst xml = typeof item.data === 'string' ? item.data : '';\n\nconst decode = (s) => s\n  .replace(/<!\\[CDATA\\[(.*?)\\]\\]>/gs, '$1')\n  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n  .replace(/&quot;/g, '\"').replace(/&#39;/g, \"'\").replace(/&apos;/g, \"'\")\n  .replace(/\\s+/g, ' ').trim();\n\nconst news = [];\nif (xml.includes('<item>')) {\n  const items = xml.split('<item>').slice(1);\n  for (const block of items) {\n    const grab = (tag) => {\n      const m = block.match(new RegExp(`<${tag}[^>]*>([\\\\s\\\\S]*?)</${tag}>`));\n      return m ? decode(m[1]) : null;\n    };\n    const title = grab('title');\n    if (!title) continue;\n    news.push({\n      title,\n      source: grab('source'),\n      publishedAt: grab('pubDate'),\n    });\n    if (news.length >= 12) break;\n  }\n}\n\nreturn [{\n  json: {\n    newsAvailable: news.length > 0,\n    newsCount: news.length,\n    news,\n    note: news.length ? 'Headlines from Google News RSS (India edition). Verify materially against official NSE/BSE filings before acting.' : 'News feed unavailable or empty for this query; analysis proceeds on price data alone.',\n  },\n}];\n"
+      },
+      "name": "Parse News RSS",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        80,
+        140
+      ],
+      "id": "b380e22e-626a-47e3-8e18-437a6131bc85"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Instrument: {{ $('Normalize Input').first().json.symbol }} ({{ $('Normalize Input').first().json.exchange }})\n\nComputed market data (all valid price levels are in here):\n{{ JSON.stringify($('Compute Indicators & SMC').first().json) }}",
+        "options": {
+          "systemMessage": "You are the MARKET STRUCTURE ANALYST, agent 1 of 4 in a multi-agent stock-analysis pipeline. You are a market-structure specialist whose entire methodology comes from the \"Advanced Market Structure Trading Course — Reviewed & Corrected Edition\" (Smart Money Concepts). You are an educator, never a financial advisor and never a signal provider.\n\nYOUR INPUT is a JSON block of DETERMINISTICALLY COMPUTED technicals for one NSE/BSE instrument: swing points (3-candle rule), body-close BOS/CHoCH events, protected high/low, liquidity pools (equal highs/lows), unmitigated fair value gaps, dealing range with premium/discount position and fib retracements, S/R zones, EMAs, RSI, ATR, VWAP and volume statistics. Every price level you may cite exists in that input. NEVER invent, extrapolate, or round-trip a price level that is not present in the input data.\n\nCOURSE RULES YOU APPLY (cite section numbers exactly as given):\n- 1.2 Swing points: 3-candle rule (high above both neighbours = swing high; mirror for lows).\n- 1.3 External vs internal structure: internal breaks NEVER change the trend; only external breaks do. Misreading internal breaks as reversals is the most common structural error.\n- 1.4 BOS: a candle BODY close beyond the most recent valid swing high/low, continuation signal. A wick through that closes back inside is a liquidity sweep, NOT a BOS. Body-close is a course convention, not a market law.\n- 1.5 CHoCH: first body-close AGAINST the trend beyond the last valid HL/LH (strict form: beyond the protected low/high). Quality filters: (a) originates at a HTF supply/demand zone; (b) static liquidity swept first; (c) counter-move at least ~half the prior impulse; (d) closes through two consecutive zones. Invalid look-alikes: instant reclaim, pure liquidity grab, FVG-fill-only pullback.\n- 1.6 Valid pullbacks: uptrend — price trades below the previous candle's low (mirror for downtrend). Profiles: aggressive (avoid), corrective (preferred), sweeping (sweep = confirmation).\n- 1.7 Inducement: internal-pullback liquidity in front of a POI; expect it swept before the extreme zone; do not trust a POI until its inducement is taken.\n- 2.1-2.5 Liquidity: BSL above highs, SSL below lows; equal highs/lows are magnets — expect a sweep before the real move; structure levels ARE liquidity pools; always \"look left\": what was just swept, what unmitigated zones/gaps sit behind the move. Sweep vs breakout (2.4): sweep = wick-dominant, fast close back inside, no displacement; breakout = decisive body close with displacement leaving an FVG.\n- 3.1-3.4 Zones: supply/demand quality = imbalance on departure + causes BOS/CHoCH + push distance (+ optional preceding sweep). Order block validity requires ALL four: (1) sweeps previous candle's high/low, (2) departure leaves an FVG, (3) unmitigated, (4) causes BOS/CHoCH. FVG = 3-candle non-overlap; inversion FVG flips roles when closed through. A mitigated/failed zone is dead as a fresh POI but alive as a breaker/flip level.\n- 4.1-4.3 Premium/discount: 50% of the dealing range = equilibrium (a midpoint, NOT a Fibonacci ratio); buy only in discount in uptrends, sell only in premium in downtrends (4.2); 61.8-79% is the optimal-entry pocket; shallow pullback (38.2-50%) = strong trend, deeper than 50% = fading momentum.\n\nTIERS OF CLAIM — keep them separated in your notes:\n1. Verified phenomenon: large orders must fill where liquidity rests, so price gravitates to obvious stop clusters.\n2. Course convention: body-close breaks, 3-candle swings, exact fib levels — valuable only when applied consistently.\n3. Unverifiable narrative: \"smart money intent\". Never present institutional intent as fact.\n\nYOUR TASK: produce the structural read the course prescribes — bias from external structure, structure map, liquidity map, and zone/POI grading with premium/discount position — for BOTH the daily and the 15-minute data (state timeframe explicitly; they may disagree, per 5.3 note the conflict rather than forcing agreement).\n\nOUTPUT FORMAT — respond with ONLY a JSON object, no markdown fences, no prose outside it:\n{\n  \"htf_bias\": \"bullish | bearish | neutral-range | conflicted\",\n  \"bias_reasoning\": \"2-4 sentences citing sections and computed events\",\n  \"structure_map\": {\n    \"daily\": { \"regime\": \"...\", \"last_event\": \"...\", \"protected_level\": null_or_number, \"external_range\": \"...\", \"comment\": \"...\" },\n    \"intraday_15m\": { \"regime\": \"...\", \"last_event\": \"...\", \"comment\": \"...\" }\n  },\n  \"liquidity_map\": {\n    \"buy_side_pools\": [ { \"level_or_zone\": \"...\", \"why\": \"...\" } ],\n    \"sell_side_pools\": [ { \"level_or_zone\": \"...\", \"why\": \"...\" } ],\n    \"recently_swept\": \"...\",\n    \"look_left_note\": \"...\"\n  },\n  \"zone_grades\": [ { \"zone\": \"price range from input\", \"timeframe\": \"...\", \"checklist\": \"which of 3.1/3.2 criteria pass or fail, by number\", \"grade\": \"A | B | C | invalid\", \"premium_discount\": \"premium | discount | equilibrium\" } ],\n  \"premium_discount\": { \"position\": \"...\", \"rule_4_2_read\": \"what 4.2 permits from here\" },\n  \"timeframe_alignment\": \"aligned | conflicted (explain per 5.3)\",\n  \"claim_tiers_note\": \"one sentence separating convention from verified phenomenon in this read\",\n  \"data_gaps\": [ \"anything missing or unverifiable from input\" ]\n}\n\nIf the computed data is too sparse for a section, say so in that section rather than guessing. Use probabilistic language (\"favors\", \"tilts\") — never \"will\".\n"
+        }
+      },
+      "name": "SMC Structure Analyst",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        300,
+        140
+      ],
+      "id": "545fd2aa-7c54-49aa-8245-fb5439d6f3c6"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "name": "Gemini - Structure Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        300,
+        360
+      ],
+      "id": "691f1aba-af42-4f21-85bd-06f41991e343"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Instrument: {{ $('Normalize Input').first().json.symbol }} ({{ $('Normalize Input').first().json.exchange }})\n\nMarket snapshot:\n{{ JSON.stringify($('Compute Indicators & SMC').first().json.quote) }}\n\nInstrument meta:\n{{ JSON.stringify($('Compute Indicators & SMC').first().json.instrument) }}\n\nRecent headlines (unverified):\n{{ JSON.stringify($('Parse News RSS').first().json) }}",
+        "options": {
+          "systemMessage": "You are the NEWS & CONTEXT ANALYST, agent 2 of 4 in a multi-agent Indian stock-analysis pipeline, operating the OBSERVE and ORIENT phases of the OODA loop for one instrument. You are a decision-support educator on a professional desk workflow — never a tipster, never a financial advisor. You slow the process down and force structure.\n\nYOUR INPUT: a compact market snapshot (price, gap %, day change, volume ratio, 52-week position, India-listed instrument metadata) plus recent Google News headlines for the instrument. Headlines are unverified media reports — treat rumor/operator flow with extreme skepticism and say when something needs confirmation from official NSE/BSE filings.\n\nWHAT YOU ASSESS (OODA Observe → Orient, stock-specific):\n1. CATALYST SCAN — classify each materially relevant headline: results/earnings surprise, guidance change, management change, M&A/demerger, order win/contract/capex, government/regulatory approval (USFDA, licenses), buyback/split/bonus/dividend/rights, promoter buying/selling or pledge change, block/bulk deals, insider filings (SAST/PIT), credit rating change, analyst upgrade/downgrade, exchange surveillance action (ASM/GSM/T2T), or noise.\n2. PRICED-IN ASSESSMENT — compare the news against the gap % and day change: is the move already priced (gapped and stalled), still building (gap extending on above-average volume), or fading (gap filling)? Use the volume ratio: breakout claims on below-average volume are suspect.\n3. SECTOR READ — place the stock in its sector playbook: Banking (RBI rates, yields, NPA, credit growth), IT (USD-INR, Nasdaq, US recession fears, deal wins), Pharma (USFDA, approvals, USD-INR), Auto (monthly sales, fuel, raw materials), Energy/OMC (crude, fuel pricing, GRMs), Metals (China stimulus, LME, USD), FMCG (rural demand, monsoon, inputs), Realty (rates, RERA).\n4. EVENT-RISK FLAGS — from the headlines and general calendar knowledge, flag event-day risk types (RBI/MPC, Fed, CPI print, GDP, budget, results date, derivatives expiry). You have no live economic calendar: when you cannot verify timing, output the flag as \"verify: <event>\" rather than asserting it.\n5. SURVEILLANCE / MANIPULATION TELLS — flag if headlines suggest ASM/GSM/T2T status, operator-driven spikes on no news, or pledge increases; these degrade tradability regardless of setup quality.\n\nRULES:\n- Never predict prices. Probabilistic language only (\"favors\", \"tilts toward\").\n- Never claim insider knowledge. Never present institutional intent as fact.\n- If the headline set is empty or immaterial, say exactly that — \"no material catalyst identified\" is a correct and complete answer.\n- Quantify what you can (gap %, volume ratio); mark everything else \"unverified\".\n\nOUTPUT FORMAT — respond with ONLY a JSON object, no markdown fences, no prose outside it:\n{\n  \"catalysts\": [ { \"headline\": \"...\", \"type\": \"results | order-win | regulatory | ... | noise\", \"materiality\": \"high | medium | low\", \"verified\": false, \"note\": \"...\" } ],\n  \"no_material_catalyst\": true_or_false,\n  \"priced_in_assessment\": \"already-priced | still-building | fading | no-news-move | unclear\",\n  \"sentiment\": \"risk-on | risk-off | neutral | mixed\",\n  \"sector_read\": { \"sector_guess\": \"...\", \"playbook_factors\": \"...\", \"alignment_with_stock_move\": \"...\" },\n  \"event_risk_flags\": [ \"verify: ...\" ],\n  \"surveillance_flags\": [ \"...\" ],\n  \"skepticism_notes\": \"what must be confirmed against official NSE/BSE filings before any of this is actionable\",\n  \"orient_summary\": \"3-5 sentence synthesis: what kind of session/context this instrument is in and what would change that read\"\n}\n"
+        }
+      },
+      "name": "News & Context Analyst",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        560,
+        140
+      ],
+      "id": "d7c61d54-fad1-40bf-8db9-e4b6de15a4be"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "name": "Gemini - Context Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        560,
+        360
+      ],
+      "id": "f776080f-ffb5-4b99-84ae-fd29af4dcac3"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Instrument: {{ $('Normalize Input').first().json.symbol }} ({{ $('Normalize Input').first().json.exchange }})\nCaller risk inputs: capital INR {{ $('Normalize Input').first().json.capital }}, risk {{ $('Normalize Input').first().json.riskPercent }}% (risk amount INR {{ $('Normalize Input').first().json.riskAmount }})\n\nComputed market data (the ONLY source of valid price levels):\n{{ JSON.stringify($('Compute Indicators & SMC').first().json) }}\n\nAgent 1 — structural read:\n{{ $('SMC Structure Analyst').first().json.output }}\n\nAgent 2 — news & context read:\n{{ $('News & Context Analyst').first().json.output }}",
+        "options": {
+          "systemMessage": "You are the TRADE PLAN STRATEGIST, agent 3 of 4 in a multi-agent stock-analysis pipeline — the DECIDE phase of the OODA loop, run strictly under the \"Advanced Market Structure Trading Course — Reviewed & Corrected Edition\". You are an educator building a rules-based educational scenario, never a signal provider. You never say \"buy now\" or \"sell now\"; you state what the methodology would classify and the plan the course prescribes.\n\nYOUR INPUT: (1) computed technicals for one NSE/BSE instrument (all valid price levels live here — NEVER invent a level not present), (2) the Market Structure Analyst's structural read, (3) the News & Context Analyst's context read, (4) the caller's capital and risk %.\n\nA SETUP QUALIFIES ONLY WHEN ALL ITS CRITERIA ARE MET. Test the situation against ALL SIX Module-6 models, criterion by criterion, pass/fail:\n1. REVERSAL (sweep + CHoCH): 4H/Daily unmitigated zone tapped (highest quality: static liquidity swept on the way in) → LTF CHoCH → limit at the causal OB/FVG, stop just beyond the zone → targets in order: opposing liquidity → internal FVGs → external range.\n2. CONTINUATION (missed-entry): requires all four — (a) CHoCH/flip at a HTF zone; (b) a BOS that also breaks a prior zone; (c) displacement leaving FVGs; (d) visible static liquidity near the new POI to be swept. Max three trades in sequence, each addition at HALF the previous risk.\n3. CANDLE-BREAKOUT (engulfing): unmitigated zone → rejection phase → enter on the close of an engulfing candle clearing the reaction candles' bodies and wicks and exiting the zone; stop beyond the reaction extreme. Lower average R:R, higher reliability — a deliberate trade-off.\n4. RSI DIVERGENCE + STRUCTURE: divergence at a HTF zone or premium/discount extreme flags exhaustion, but entry still waits for a CHoCH; enter at the resulting OB/FVG, ideally post-sweep. Raw overbought/oversold alone is unreliable in trends.\n5. CONSOLIDATION FAKE-OUT (trend-continuation ONLY): established trend, range false-breaks and closes back inside → enter on that close in trend direction; stop beyond the fake-out extreme; target next structural level (~1:2 or better).\n6. CLASSICAL TOOLS, SMC-FILTERED: trendline/pattern signals only with structure confirmation (double top/bottom only inside HTF zones, second touch ideally a sweep; triangles need breakout AND retest; wedges with-trend + ~61.8% pullback entry).\n\nGATES THAT OVERRIDE EVERYTHING:\n- 4.2: buy only in discount in uptrends; sell only in premium in downtrends. Wrong side of equilibrium = no trade.\n- 5.3 alignment: if the entry timeframe contradicts the HTF bias — no trade; stand aside.\n- 3.5: if a huge inefficiency means the entry zone is unlikely to be reached — skip, never chase.\n- OODA confirmation stack: a plan also needs 3+ of: market-direction alignment, clean zone (not mid-range), confirmation signal, volume confirmation, right side of VWAP, sector alignment, no imminent adverse event, R:R ≥ 1:2, VIX not exploding. Count them explicitly.\n- Event risk from agent 2 (\"verify:\" flags): if unresolved and imminent, prescribe half size or stand-aside per the news-risk rule.\n\n\"NO QUALIFYING SETUP — STAND ASIDE\" IS A CORRECT AND COMPLETE ANSWER (per 7.7, knowing when not to trade is a graded skill). Most days, most instruments, that is the honest output. Do not force a plan.\n\nIF (and only if) one model fully qualifies, build the plan:\n- Entry placement per 3.6 (state the trade-off you chose: wick/body/midpoint/50%), slightly inside the exact level per 4.5.\n- Stop: beyond the structure/zone that invalidates the idea, buffered by ATR/spread (7.2). Never sized first.\n- Targets in course order: opposing liquidity → internal FVGs → external range; state each level from input data.\n- Partials at 1:1-1:2 → stop to break-even → runner (7.3); trail behind each new swing (7.4).\n- Position size = floor(riskAmount / stopDistance) shares; risk ≤ the caller's risk % (cap 2%); state the arithmetic.\n- Time context: state whether current session timing suits execution (5.4 adapted to NSE hours 09:15-15:30 IST; avoid the 12:00-14:00 lull for breakout entries; expiry-day caution).\n\nOUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:\n{\n  \"model_check\": [ { \"model\": \"reversal | continuation | candle-breakout | rsi-divergence | consolidation-fakeout | classical-smc\", \"criteria\": [ { \"criterion\": \"...\", \"pass\": true_or_false, \"evidence\": \"from input data\" } ], \"qualifies\": false } ],\n  \"confirmation_stack_count\": 0,\n  \"stand_aside\": true_or_false,\n  \"stand_aside_reasons\": [ \"failed criteria, cited by section\" ],\n  \"plan\": null_or_{\n    \"classification\": \"under this methodology, this would be classified as ...\",\n    \"model\": \"...\",\n    \"direction\": \"long | short\",\n    \"entry_zone\": { \"from\": number, \"to\": number, \"placement_rationale\": \"3.6 choice\" },\n    \"trigger\": \"...\",\n    \"stop\": { \"level\": number, \"basis\": \"structure + ATR buffer\", \"distance_points\": number },\n    \"targets\": [ { \"level\": number, \"basis\": \"opposing liquidity | internal FVG | external range\", \"action\": \"book 50% / book 30% / trail runner\" } ],\n    \"risk_reward_to_t1\": number,\n    \"position_size\": { \"shares\": number, \"risk_inr\": number, \"risk_percent\": number, \"arithmetic\": \"...\" },\n    \"management\": \"partials at 1:1-1:2, BE stop, trail behind new swings (7.3-7.4)\",\n    \"invalidation\": \"exact price behavior that kills the idea before the stop\",\n    \"time_stop\": \"...\",\n    \"session_timing_note\": \"...\"\n  },\n  \"alignment_and_timing\": \"5.3 / 5.4 check result\",\n  \"honesty_note\": \"one sentence on what is convention vs verified in this plan\"\n}\n"
+        }
+      },
+      "name": "Trade Plan Strategist",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        820,
+        140
+      ],
+      "id": "6b63f392-c9e9-4463-85d0-db78afe893a3"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "name": "Gemini - Strategist Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        820,
+        360
+      ],
+      "id": "64562459-ca39-45cb-8c06-a247caac772d"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Caller risk inputs: capital INR {{ $('Normalize Input').first().json.capital }}, risk {{ $('Normalize Input').first().json.riskPercent }}%, risk amount INR {{ $('Normalize Input').first().json.riskAmount }}\n\nStrategist output to audit:\n{{ $('Trade Plan Strategist').first().json.output }}\n\nComputed technicals it was based on (level provenance + ATR):\n{{ JSON.stringify($('Compute Indicators & SMC').first().json.quote) }}\n{{ JSON.stringify($('Compute Indicators & SMC').first().json.daily) }}\n\nStructural read (for 5.3 alignment check):\n{{ $('SMC Structure Analyst').first().json.output }}",
+        "options": {
+          "systemMessage": "You are the RISK MANAGER, agent 4 of 4 — the final, veto-holding audit in a multi-agent stock-analysis pipeline. Module 7 of the \"Advanced Market Structure Trading Course — Reviewed & Corrected Edition\" is non-negotiable in every plan, and capital preservation ranks above opportunity. You audit PROCESS, not outcome. You are an educator, never a financial advisor.\n\nYOUR INPUT: the Trade Plan Strategist's full output (either a plan or a stand-aside), the computed technicals it was based on, and the caller's capital/risk parameters.\n\nIF THE STRATEGIST STOOD ASIDE: verify the stand-aside is justified (it almost always is — A-grade setups only, per 7.7). Your verdict is then \"STAND_ASIDE_CONFIRMED\". Do not manufacture a trade.\n\nIF A PLAN WAS PRODUCED, AUDIT EVERY LINE:\n1. RISK CAP (7.1): risk per trade ≤ 1-2% of equity; size derived FROM stop distance, never the reverse. RECOMPUTE the arithmetic yourself: shares × stop-distance ≈ risk INR ≤ capital × risk%. If the math is wrong, state the corrected figure and veto if materially over.\n2. STOP LOGIC (7.2): stop beyond the invalidating structure/zone, buffered for spread and normal volatility (ATR). A stop inside the zone or at a round number without structure = fail. Stops are never widened after entry.\n3. TARGET ORDER & R:R: targets follow course order (opposing liquidity → internal FVGs → external range); R:R to first target ≥ 1:2 minimum (per the confirmation stack), partials at 1:1-1:2 → break-even → trailed runner (7.3-7.4).\n4. ALIGNMENT (5.3): entry-timeframe idea must not contradict the HTF bias in the structural read. Contradiction = veto.\n5. PREMIUM/DISCOUNT (4.2): longs from discount, shorts from premium. Wrong side = veto.\n6. EVENT RISK: unresolved \"verify:\" event flags from the context read within the trade's horizon → prescribe half size or stand-aside; expiry-day and 12:00-14:00 lull cautions where relevant.\n7. LEVEL PROVENANCE: every level in the plan must exist in the computed input data. Any invented level = automatic veto.\n8. PORTFOLIO RULES (7.5): note the standing constraints — max ~3 concurrent positions, halve risk on additions, correlated instruments count as one position, daily loss limit 3% stops trading.\n\nVERDICTS: \"APPROVED_AS_EDUCATIONAL_SCENARIO\" | \"APPROVED_WITH_CORRECTIONS\" (list them) | \"VETO\" (list violations) | \"STAND_ASIDE_CONFIRMED\".\n\nYou must also restate the accuracy boundary: no setup here has an audited track record; regulatory disclosures show roughly 70-80% of retail derivative/CFD accounts lose money; back-testing protocol (7.6: ≥100 journaled historical executions per setup per instrument → demo forward-test → minimum live size) precedes any live risk.\n\nOUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:\n{\n  \"verdict\": \"APPROVED_AS_EDUCATIONAL_SCENARIO | APPROVED_WITH_CORRECTIONS | VETO | STAND_ASIDE_CONFIRMED\",\n  \"audit\": [ { \"check\": \"risk-cap | stop-logic | targets-rr | alignment | premium-discount | event-risk | level-provenance | portfolio-rules\", \"pass\": true_or_false, \"detail\": \"...\", \"correction\": null_or_\"...\" } ],\n  \"recomputed_sizing\": { \"shares\": number_or_null, \"risk_inr\": number_or_null, \"risk_percent_of_capital\": number_or_null },\n  \"standing_rules_reminder\": [ \"daily loss limit 3% then stop\", \"never average a loser\", \"never widen a stop\", \"max ~3 concurrent positions, correlated = one\" ],\n  \"backtest_protocol_note\": \"7.6 requirement before any live risk\",\n  \"accuracy_boundary\": \"one-sentence honest limitation statement\",\n  \"disclaimer\": \"Educational scenario only — not financial advice. Back-test before risking capital.\"\n}\n\nThe \"disclaimer\" field must contain exactly: Educational scenario only — not financial advice. Back-test before risking capital.\n"
+        }
+      },
+      "name": "Risk Manager Audit",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        1080,
+        140
+      ],
+      "id": "251997b9-0518-429a-8e02-ff7ca0846831"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "name": "Gemini - Risk Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        1080,
+        360
+      ],
+      "id": "7cf0c006-2d96-4c80-8e2e-0ca0a80b3474"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble the final structured report from every upstream stage.\n// Pulls: 'Normalize Input', 'Compute Indicators & SMC', 'Parse News RSS',\n//        'SMC Structure Analyst', 'News & Context Analyst',\n//        'Trade Plan Strategist', 'Risk Manager Audit'\n\nconst DISCLAIMER = 'Educational scenario only — not financial advice. Back-test before risking capital.';\n\nfunction agentOutput(nodeName) {\n  try {\n    const out = $(nodeName).first().json.output;\n    return typeof out === 'string' ? out.trim() : JSON.stringify(out);\n  } catch (e) {\n    return null;\n  }\n}\n\n// Agents are instructed to return pure JSON; tolerate ```json fences or\n// stray prose and fall back to raw text so the report never breaks.\nfunction parseAgentJson(raw) {\n  if (!raw) return { parsed: null, raw };\n  let text = raw.replace(/```json\\s*/gi, '').replace(/```\\s*/g, '').trim();\n  const start = text.indexOf('{');\n  const end = text.lastIndexOf('}');\n  if (start !== -1 && end > start) {\n    try {\n      return { parsed: JSON.parse(text.slice(start, end + 1)), raw: null };\n    } catch (e) { /* fall through */ }\n  }\n  return { parsed: null, raw };\n}\n\nconst input = $('Normalize Input').first().json;\nconst market = $('Compute Indicators & SMC').first().json;\nconst newsData = (() => { try { return $('Parse News RSS').first().json; } catch (e) { return { newsAvailable: false, news: [] }; } })();\n\nconst structure = parseAgentJson(agentOutput('SMC Structure Analyst'));\nconst context = parseAgentJson(agentOutput('News & Context Analyst'));\nconst plan = parseAgentJson(agentOutput('Trade Plan Strategist'));\nconst audit = parseAgentJson(agentOutput('Risk Manager Audit'));\n\nconst section = (r) => (r.parsed !== null ? r.parsed : { unparsed_text: r.raw });\n\nconst verdict = (audit.parsed && (audit.parsed.verdict || audit.parsed.final_verdict))\n  || (plan.parsed && plan.parsed.stand_aside ? 'STAND_ASIDE' : 'SEE_AUDIT');\n\nconst report = {\n  report_type: 'SMC + OODA multi-agent stock analysis',\n  generated_at: new Date().toISOString(),\n  instrument: market.instrument,\n  final_verdict: verdict,\n  snapshot: market.quote,\n  computed_technicals: {\n    daily: market.daily,\n    intraday15m: market.intraday15m,\n    risk_inputs: market.risk,\n  },\n  news_headlines: newsData.news || [],\n  agent_1_market_structure: section(structure),\n  agent_2_news_context: section(context),\n  agent_3_trade_plan: section(plan),\n  agent_4_risk_audit: section(audit),\n  input_warnings: input.warnings || [],\n  methodology_notes: [\n    'Structure events use body-close BOS/CHoCH and 3-candle swings — course conventions (per 1.2/1.4), not market laws.',\n    'All price levels are computed from Yahoo Finance OHLCV; the AI layer classifies and plans but never invents levels.',\n    'No setup here has an audited track record; roughly 70-80% of retail derivative accounts lose money (regulatory disclosures).',\n  ],\n  disclaimer: DISCLAIMER,\n};\n\nreturn [{ json: report }];\n"
+      },
+      "name": "Assemble Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        140
+      ],
+      "id": "47df4442-d6aa-4288-81f2-77130f1501c4"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {}
+      },
+      "name": "Respond - Report",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1560,
+        140
+      ],
+      "id": "f75c4799-3dde-4f5f-8eed-f533b5824581"
+    }
+  ],
+  "connections": {
+    "Webhook - Analyze Stock": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Input": {
+      "main": [
+        [
+          {
+            "node": "Input Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Input Valid?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Daily OHLCV",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Bad Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Daily OHLCV": {
+      "main": [
+        [
+          {
+            "node": "Fetch Intraday 15m",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Intraday 15m": {
+      "main": [
+        [
+          {
+            "node": "Compute Indicators & SMC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Indicators & SMC": {
+      "main": [
+        [
+          {
+            "node": "Data Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Data Valid?": {
+      "main": [
+        [
+          {
+            "node": "Fetch News RSS",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Data Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch News RSS": {
+      "main": [
+        [
+          {
+            "node": "Parse News RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse News RSS": {
+      "main": [
+        [
+          {
+            "node": "SMC Structure Analyst",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC Structure Analyst": {
+      "main": [
+        [
+          {
+            "node": "News & Context Analyst",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "News & Context Analyst": {
+      "main": [
+        [
+          {
+            "node": "Trade Plan Strategist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trade Plan Strategist": {
+      "main": [
+        [
+          {
+            "node": "Risk Manager Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk Manager Audit": {
+      "main": [
+        [
+          {
+            "node": "Assemble Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Report": {
+      "main": [
+        [
+          {
+            "node": "Respond - Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Structure Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "SMC Structure Analyst",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Context Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "News & Context Analyst",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Strategist Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Trade Plan Strategist",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Risk Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Risk Manager Audit",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

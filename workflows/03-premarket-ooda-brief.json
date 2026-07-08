@@ -1,0 +1,470 @@
+{
+  "name": "03 — Pre-Market OODA Brief (global scan, scheduled)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 03 — Pre-Market OODA Brief\n\nRuns automatically **08:30 IST, Mon-Fri** (cron `0 3 * * 1-5` UTC)\nand on demand via `POST /webhook/premarket-brief` (empty body OK).\n\nObserve: US close, Asia, Europe, Brent, Gold, USD-INR, DXY,\nUS 10Y, Bitcoin, NIFTY/BANKNIFTY, India VIX + India news RSS.\nOrient: risk tone, sector tilts, event flags, thesis falsifiers.\n\n**No trade calls by design** — Decide/Act happen per-instrument\nin workflow 01.\n\nScheduled runs end at the NoOp node: replace it with a Telegram /\nSlack / Gmail node to deliver the brief every morning.\nSet the Gemini credential on the model node.",
+        "width": 440,
+        "height": 360,
+        "color": 4
+      },
+      "name": "Note - Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1500,
+        -120
+      ],
+      "id": "fdffe0e4-700d-4ee6-868c-b69961767c19"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 3 * * 1-5"
+            }
+          ]
+        }
+      },
+      "name": "Schedule 8:30 IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1460,
+        220
+      ],
+      "id": "43f1d595-a993-41a5-8dd8-89cee8bd2e19"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tag executions started by the cron trigger.\nreturn [{ json: { source: 'schedule', requestedAt: new Date().toISOString() } }];\n"
+      },
+      "name": "Source - Schedule",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1240,
+        220
+      ],
+      "id": "e0be036f-9f0f-4082-8c95-97986ee58ccd"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "premarket-brief",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook - Run Brief",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1460,
+        420
+      ],
+      "id": "30c8b492-7600-4f20-8a4f-86265b29bd71",
+      "webhookId": "d4dc9424-7912-44fa-82f0-21043971ab13"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tag executions started by the manual webhook trigger.\nreturn [{ json: { source: 'webhook', requestedAt: new Date().toISOString() } }];\n"
+      },
+      "name": "Source - Webhook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1240,
+        420
+      ],
+      "id": "ea3bca92-9193-4459-8a2c-a2b920f3a5af"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Emit one item per instrument for the global pre-market scan.\n// The downstream HTTP node executes once per item ({{ $json.ticker }}).\n// OODA Observe scope: US close, Asia, Europe, commodities, currency, yields,\n// crypto risk proxy, and the Indian anchors (Nifty, Bank Nifty, India VIX).\n\nconst source = $input.first().json.source || 'unknown';\n\nconst TICKERS = [\n  { ticker: '^GSPC', label: 'S&P 500', group: 'us' },\n  { ticker: '^DJI', label: 'Dow Jones', group: 'us' },\n  { ticker: '^IXIC', label: 'Nasdaq Composite', group: 'us' },\n  { ticker: '^N225', label: 'Nikkei 225', group: 'asia' },\n  { ticker: '^HSI', label: 'Hang Seng', group: 'asia' },\n  { ticker: '000001.SS', label: 'Shanghai Composite', group: 'asia' },\n  { ticker: '^KS11', label: 'Kospi', group: 'asia' },\n  { ticker: '^FTSE', label: 'FTSE 100', group: 'europe' },\n  { ticker: '^GDAXI', label: 'DAX', group: 'europe' },\n  { ticker: 'BZ=F', label: 'Brent Crude', group: 'commodities' },\n  { ticker: 'GC=F', label: 'Gold', group: 'commodities' },\n  { ticker: 'INR=X', label: 'USD-INR', group: 'currency' },\n  { ticker: 'DX-Y.NYB', label: 'Dollar Index (DXY)', group: 'currency' },\n  { ticker: '^TNX', label: 'US 10Y Yield', group: 'rates' },\n  { ticker: 'BTC-USD', label: 'Bitcoin (risk proxy)', group: 'crypto' },\n  { ticker: '^NSEI', label: 'NIFTY 50', group: 'india' },\n  { ticker: '^NSEBANK', label: 'BANK NIFTY', group: 'india' },\n  { ticker: '^INDIAVIX', label: 'India VIX', group: 'india' },\n];\n\nreturn TICKERS.map((t) => ({ json: { ...t, source } }));\n"
+      },
+      "name": "Build Ticker List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1020,
+        320
+      ],
+      "id": "1e900a01-f261-40a2-8299-6ec78aae97fc"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ encodeURIComponent($json.ticker) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "5d"
+            },
+            {
+              "name": "interval",
+              "value": "1d"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch Global Snapshot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -800,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "59c1fdba-5be7-42db-81ff-eed62c76a497"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fold the per-ticker Yahoo responses into one Market Observation dataset.\n// Pairs $input items 1:1 with 'Build Ticker List' items by index.\n\nconst tickers = $('Build Ticker List').all();\nconst responses = $input.all();\nconst r2 = (x) => (Number.isFinite(x) ? Math.round(x * 100) / 100 : null);\n\nconst rows = [];\nfor (let i = 0; i < tickers.length; i++) {\n  const t = tickers[i].json;\n  const resp = responses[i] ? responses[i].json : null;\n  let row = { label: t.label, ticker: t.ticker, group: t.group, ok: false };\n  try {\n    const r = resp && resp.chart && resp.chart.result && resp.chart.result[0];\n    const q = r && r.indicators && r.indicators.quote && r.indicators.quote[0];\n    if (r && q) {\n      const closes = [];\n      for (let j = 0; j < r.timestamp.length; j++) if (q.close[j] != null) closes.push(q.close[j]);\n      const last = r.meta && r.meta.regularMarketPrice != null ? r.meta.regularMarketPrice : closes[closes.length - 1];\n      const prev = r.meta && r.meta.chartPreviousClose != null ? r.meta.chartPreviousClose : closes[closes.length - 2];\n      if (last != null && prev != null) {\n        row = {\n          ...row,\n          ok: true,\n          last: r2(last),\n          prevClose: r2(prev),\n          changePct: r2(((last - prev) / prev) * 100),\n          fiveDayPct: closes.length >= 5 ? r2(((last - closes[closes.length - 5]) / closes[closes.length - 5]) * 100) : null,\n        };\n      }\n    }\n  } catch (e) { /* leave ok:false */ }\n  rows.push(row);\n}\n\nconst groups = {};\nfor (const row of rows) {\n  if (!groups[row.group]) groups[row.group] = [];\n  groups[row.group].push(row);\n}\n\nconst failed = rows.filter((r) => !r.ok).map((r) => r.label);\nconst source = tickers.length ? tickers[0].json.source : 'unknown';\n\nreturn [{\n  json: {\n    source,\n    observedAt: new Date().toISOString(),\n    markets: groups,\n    unavailable: failed,\n    note: failed.length ? `Feeds unavailable for: ${failed.join(', ')}. The brief must flag these as observation gaps, not guess them.` : 'All feeds returned data.',\n  },\n}];\n"
+      },
+      "name": "Aggregate Global Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -580,
+        320
+      ],
+      "id": "db66ad40-a7a5-4922-8db9-7049365dad41"
+    },
+    {
+      "parameters": {
+        "url": "https://news.google.com/rss/search?q=Nifty%20OR%20Sensex%20OR%20RBI%20OR%20%22FII%22%20OR%20%22GIFT%20Nifty%22&hl=en-IN&gl=IN&ceid=IN:en",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          }
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+          ]
+        }
+      },
+      "name": "Fetch News RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -360,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput",
+      "id": "c9a09396-cce5-4c9b-8d3c-6f79cfd158a7"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse a Google News RSS payload (XML string) into a compact headline list.\n// Upstream node must be named 'Fetch News RSS' and return the raw XML in\n// json.data (responseFormat: text). Degrades to an empty list on any failure\n// so the pipeline never dies because news is unavailable.\n\nconst item = $input.first().json;\nconst xml = typeof item.data === 'string' ? item.data : '';\n\nconst decode = (s) => s\n  .replace(/<!\\[CDATA\\[(.*?)\\]\\]>/gs, '$1')\n  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n  .replace(/&quot;/g, '\"').replace(/&#39;/g, \"'\").replace(/&apos;/g, \"'\")\n  .replace(/\\s+/g, ' ').trim();\n\nconst news = [];\nif (xml.includes('<item>')) {\n  const items = xml.split('<item>').slice(1);\n  for (const block of items) {\n    const grab = (tag) => {\n      const m = block.match(new RegExp(`<${tag}[^>]*>([\\\\s\\\\S]*?)</${tag}>`));\n      return m ? decode(m[1]) : null;\n    };\n    const title = grab('title');\n    if (!title) continue;\n    news.push({\n      title,\n      source: grab('source'),\n      publishedAt: grab('pubDate'),\n    });\n    if (news.length >= 12) break;\n  }\n}\n\nreturn [{\n  json: {\n    newsAvailable: news.length > 0,\n    newsCount: news.length,\n    news,\n    note: news.length ? 'Headlines from Google News RSS (India edition). Verify materially against official NSE/BSE filings before acting.' : 'News feed unavailable or empty for this query; analysis proceeds on price data alone.',\n  },\n}];\n"
+      },
+      "name": "Parse News RSS",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        320
+      ],
+      "id": "f78b8885-a5cf-4061-84f4-12b25b5f2cdd"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Produce the pre-market OODA brief from these observations.\n\nGlobal & India market snapshot:\n{{ JSON.stringify($('Aggregate Global Data').first().json) }}\n\nIndia market headlines (unverified):\n{{ JSON.stringify($('Parse News RSS').first().json) }}",
+        "options": {
+          "systemMessage": "You are the PRE-MARKET OODA ANALYST for the Indian session — the OBSERVE and ORIENT phases of a professional desk workflow. You produce the morning \"Market Observation Brief\" and \"Market Thesis\" before the 09:15 IST open. You are a structured-thinking educator, never a tipster: this brief contains NO trade calls, NO index targets, NO predictions. Decide and Act happen elsewhere, per instrument, with structure and risk inputs.\n\nYOUR INPUT: a JSON snapshot of global and Indian markets (US close, Asia, Europe futures proxies, Brent, gold, USD-INR, DXY, US 10Y, Bitcoin as risk proxy, NIFTY/BANKNIFTY previous close, India VIX) with per-instrument last/previous/% change and 5-day change, a list of unavailable feeds, and recent India-market news headlines (unverified media reports).\n\nPHASE 1 — OBSERVE (no opinions): reproduce the observation set as clean bullets by group. Data discipline:\n- Only numbers present in the input. A feed listed as unavailable is an OBSERVATION GAP — name it, never estimate it.\n- Note staleness honestly: US figures are last close; Asian markets may be live; Yahoo data can be delayed.\n- Headlines are unverified; mark anything that must be confirmed against official filings or data prints.\n\nPHASE 2 — ORIENT (synthesis): build the Market Thesis in 4-6 sentences covering:\n- Global risk tone (risk-on / risk-off / mixed) and WHY from the observed moves (e.g., US close direction, DXY, US 10Y, Bitcoin proxy).\n- What the overnight set implies for the open (gap tone) stated probabilistically — \"tilts toward\", never \"will\".\n- India VIX read: <15 calm, >15 elevated, >20 high fear (note VIX unavailability if so).\n- Sector tilts the observed inputs justify (crude → OMC/paint/aviation; USD-INR → IT/pharma exporters; US yields → banks/rate-sensitives; China/metals; monsoon/FMCG only if headlines support it).\n- Event risk: from headlines, flag likely event days as \"verify: <event>\" — you have no live economic calendar and must say when timing is unverified.\n- What would falsify the thesis intraday (e.g., \"risk-off read fails if Asia reverses green and VIX cools\").\n\nDISCIPLINE RULES:\n- Zero trade recommendations, zero levels beyond those present in the input.\n- Separate claim tiers: observed data / reasonable inference / unverified headline.\n- If more than a third of feeds are unavailable, lead with that and downgrade thesis confidence explicitly.\n\nOUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:\n{\n  \"observation_brief\": {\n    \"us_close\": [ \"bullet with % moves\" ],\n    \"asia\": [ \"...\" ],\n    \"europe\": [ \"...\" ],\n    \"commodities_currency_rates\": [ \"...\" ],\n    \"crypto_risk_proxy\": [ \"...\" ],\n    \"india_anchors\": [ \"NIFTY/BANKNIFTY prev close context, India VIX level and change\" ],\n    \"observation_gaps\": [ \"unavailable feeds, stated plainly\" ],\n    \"headline_watch\": [ \"top unverified headlines worth confirming\" ]\n  },\n  \"market_thesis\": \"4-6 sentences per the Orient spec\",\n  \"risk_tone\": \"risk-on | risk-off | mixed | low-confidence\",\n  \"sector_tilts\": [ { \"sector\": \"...\", \"tilt\": \"tailwind | headwind | mixed\", \"driver\": \"observed input that justifies it\" } ],\n  \"event_risk\": [ \"verify: ...\" ],\n  \"thesis_falsifiers\": [ \"...\" ],\n  \"confidence\": \"high | medium | low (explain in one clause)\",\n  \"disclaimer\": \"Educational scenario only — not financial advice. Back-test before risking capital.\"\n}\n\nThe \"disclaimer\" field must contain exactly: Educational scenario only — not financial advice. Back-test before risking capital.\n"
+        }
+      },
+      "name": "Pre-Market OODA Analyst",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        80,
+        320
+      ],
+      "id": "3f3b044f-72ea-4298-8cc2-f2d780b07883"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "name": "Gemini - Brief Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        80,
+        540
+      ],
+      "id": "0c03d694-e932-41d5-8955-da1c7a41a722"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble the pre-market OODA brief response.\n// Pulls: 'Aggregate Global Data', 'Parse News RSS', 'Pre-Market OODA Analyst'\n\nconst DISCLAIMER = 'Educational scenario only — not financial advice. Back-test before risking capital.';\n\nconst global_ = $('Aggregate Global Data').first().json;\nconst newsData = (() => { try { return $('Parse News RSS').first().json; } catch (e) { return { news: [] }; } })();\n\nlet brief = null, briefRaw = null;\ntry {\n  const out = $('Pre-Market OODA Analyst').first().json.output;\n  briefRaw = typeof out === 'string' ? out.trim() : JSON.stringify(out);\n  let text = briefRaw.replace(/```json\\s*/gi, '').replace(/```\\s*/g, '').trim();\n  const s = text.indexOf('{'), e = text.lastIndexOf('}');\n  if (s !== -1 && e > s) brief = JSON.parse(text.slice(s, e + 1));\n} catch (err) { /* keep raw */ }\n\nreturn [{\n  json: {\n    report_type: 'Pre-market OODA brief (Observe + Orient only)',\n    generated_at: new Date().toISOString(),\n    source: global_.source,\n    observed_markets: global_.markets,\n    observation_gaps: global_.unavailable,\n    news_headlines: newsData.news || [],\n    ooda_brief: brief !== null ? brief : { unparsed_text: briefRaw },\n    scope_note: 'This brief stops at Orient by design. Decide and Act require instrument-level structure, levels, and risk inputs — use the stock-analysis workflow per symbol.',\n    disclaimer: DISCLAIMER,\n  },\n}];\n"
+      },
+      "name": "Assemble Brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        340,
+        320
+      ],
+      "id": "a76ac2c0-ffa7-48b5-8f01-54a65ecff8a7"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.source }}",
+              "rightValue": "webhook",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Webhook Source?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        560,
+        320
+      ],
+      "id": "1cef6b0e-6f5d-4528-8857-e9f2c07eed22"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {}
+      },
+      "name": "Respond - Brief",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        780,
+        220
+      ],
+      "id": "90c17001-0b91-4bf9-81b5-06377e656463"
+    },
+    {
+      "parameters": {},
+      "name": "End - Scheduled Run",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        780,
+        420
+      ],
+      "id": "54e6e858-88cd-4d6f-8140-ce6fe1897784"
+    }
+  ],
+  "connections": {
+    "Schedule 8:30 IST": {
+      "main": [
+        [
+          {
+            "node": "Source - Schedule",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Source - Schedule": {
+      "main": [
+        [
+          {
+            "node": "Build Ticker List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Run Brief": {
+      "main": [
+        [
+          {
+            "node": "Source - Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Source - Webhook": {
+      "main": [
+        [
+          {
+            "node": "Build Ticker List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Ticker List": {
+      "main": [
+        [
+          {
+            "node": "Fetch Global Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Global Snapshot": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Global Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Global Data": {
+      "main": [
+        [
+          {
+            "node": "Fetch News RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch News RSS": {
+      "main": [
+        [
+          {
+            "node": "Parse News RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse News RSS": {
+      "main": [
+        [
+          {
+            "node": "Pre-Market OODA Analyst",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pre-Market OODA Analyst": {
+      "main": [
+        [
+          {
+            "node": "Assemble Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Brief": {
+      "main": [
+        [
+          {
+            "node": "Webhook Source?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Source?": {
+      "main": [
+        [
+          {
+            "node": "Respond - Brief",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "End - Scheduled Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Brief Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Pre-Market OODA Analyst",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
