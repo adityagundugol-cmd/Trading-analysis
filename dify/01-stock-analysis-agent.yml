@@ -1,0 +1,1733 @@
+app:
+  description: 'Multi-agent NSE/BSE stock analysis: Yahoo OHLCV -> deterministic indicator & SMC engine -> news -> 4 sequential Gemini agents -> structured JSON report. Educational decision-support; the AI never invents price levels.'
+  icon: 📊
+  icon_background: '#EFF1F5'
+  mode: workflow
+  name: 01 — AI Stock Analysis Agent (NSE/BSE, SMC + OODA)
+  use_icon_as_answer_icon: false
+kind: app
+version: 0.3.0
+workflow:
+  conversation_variables: []
+  environment_variables: []
+  features:
+    file_upload:
+      image:
+        enabled: false
+        number_limits: 3
+        transfer_methods:
+          - local_file
+          - remote_url
+    opening_statement: ''
+    retriever_resource:
+      enabled: false
+    sensitive_word_avoidance:
+      enabled: false
+    speech_to_text:
+      enabled: false
+    suggested_questions: []
+    suggested_questions_after_answer:
+      enabled: false
+    text_to_speech:
+      enabled: false
+      language: ''
+      voice: ''
+  graph:
+    nodes:
+      - id: start1
+        type: custom
+        position:
+          x: 30
+          'y': 300
+        positionAbsolute:
+          x: 30
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Start
+          type: start
+          variables:
+            - variable: symbol
+              label: Stock symbol (e.g. RELIANCE, NIFTY)
+              type: text-input
+              required: true
+              max_length: 32
+              options: []
+            - variable: exchange
+              label: 'Exchange: NSE or BSE (default NSE)'
+              type: text-input
+              required: false
+              max_length: 8
+              options: []
+            - variable: capital
+              label: Capital in INR (default 100000)
+              type: number
+              required: false
+              options: []
+            - variable: risk_percent
+              label: Risk % per trade (default 1, max 2)
+              type: number
+              required: false
+              options: []
+      - id: norm1
+        type: custom
+        position:
+          x: 330
+          'y': 300
+        positionAbsolute:
+          x: 330
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Normalize Input
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): normalize & validate the stock-analysis inputs.
+            // ---- begin core/normalize_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: stock-analysis input normalization.
+            // normalizeStockInput(raw) with raw = { symbol, exchange, capital, risk_percent }
+            // Returns: { valid, error?, symbol, yahooSymbol, exchange, isIndex, capital,
+            //            riskPercent, riskAmount, newsQuery, warnings[], requestedAt }
+            // ============================================================================
+
+            function normalizeStockInput(raw) {
+              const warnings = [];
+
+              // --- symbol ---------------------------------------------------------------
+              const rawSymbol = raw.symbol;
+              if (rawSymbol === undefined || rawSymbol === null || String(rawSymbol).trim() === '') {
+                return { valid: false, error: "Missing required field 'symbol'. Send {\"symbol\": \"RELIANCE\"} (NSE ticker, BSE ticker with exchange=BSE, or NIFTY / BANKNIFTY / SENSEX)." };
+              }
+              let symbol = String(rawSymbol).trim().toUpperCase();
+
+              // --- exchange -------------------------------------------------------------
+              let exchange = String(raw.exchange || 'NSE').trim().toUpperCase();
+              if (exchange === '') exchange = 'NSE';
+              if (symbol.endsWith('.NS')) { symbol = symbol.slice(0, -3); exchange = 'NSE'; }
+              if (symbol.endsWith('.BO')) { symbol = symbol.slice(0, -3); exchange = 'BSE'; }
+              if (exchange !== 'NSE' && exchange !== 'BSE') {
+                return { valid: false, error: "Field 'exchange' must be 'NSE' or 'BSE' (default NSE)." };
+              }
+
+              if (!/^[A-Z0-9&\-]{1,25}$/.test(symbol)) {
+                return { valid: false, error: `Symbol '${symbol}' contains unsupported characters. Use the plain NSE/BSE ticker, e.g. RELIANCE, TCS, M&M, BAJAJ-AUTO.` };
+              }
+
+              // --- index mapping (Yahoo Finance symbols) ---------------------------------
+              const INDEX_MAP = {
+                NIFTY: '^NSEI', NIFTY50: '^NSEI', 'NIFTY-50': '^NSEI',
+                BANKNIFTY: '^NSEBANK', NIFTYBANK: '^NSEBANK',
+                SENSEX: '^BSESN',
+                INDIAVIX: '^INDIAVIX', VIX: '^INDIAVIX',
+              };
+              const isIndex = Object.prototype.hasOwnProperty.call(INDEX_MAP, symbol);
+              const yahooSymbol = isIndex
+                ? INDEX_MAP[symbol]
+                : symbol + (exchange === 'BSE' ? '.BO' : '.NS');
+
+              // --- risk inputs (Module 7: risk per trade <= 1-2% of equity) ---------------
+              let capital = Number(raw.capital);
+              if (!Number.isFinite(capital) || capital <= 0) {
+                capital = 100000;
+                warnings.push('No valid capital supplied; defaulting to INR 100,000 for position-sizing examples.');
+              }
+              let riskPercent = Number(raw.risk_percent);
+              if (!Number.isFinite(riskPercent) || riskPercent <= 0) {
+                riskPercent = 1;
+                warnings.push('No valid risk_percent supplied; defaulting to 1% per Module 7.');
+              }
+              if (riskPercent > 2) {
+                warnings.push(`Requested risk ${riskPercent}% exceeds the Module 7 hard cap; clamped to 2%.`);
+                riskPercent = 2;
+              }
+
+              const companyHint = isIndex ? symbol : symbol.replace(/-/g, ' ');
+              const newsQuery = isIndex
+                ? `${companyHint} index market outlook India`
+                : `"${companyHint}" stock NSE OR BSE India`;
+
+              return {
+                valid: true,
+                symbol,
+                exchange: isIndex ? 'INDEX' : exchange,
+                isIndex,
+                yahooSymbol,
+                capital,
+                riskPercent,
+                riskAmount: Math.round(capital * riskPercent) / 100,
+                newsQuery,
+                warnings,
+                requestedAt: new Date().toISOString(),
+              };
+            }
+            // ---- end core/normalize_core.js ----
+
+            function main({ symbol, exchange, capital, risk_percent }) {
+              const cfg = normalizeStockInput({ symbol, exchange, capital, risk_percent });
+              return {
+                status: cfg.valid ? 'ok' : 'error',
+                error: cfg.valid ? '' : cfg.error,
+                cfg_json: JSON.stringify(cfg),
+                symbol_out: cfg.symbol || '',
+                exchange_label: cfg.exchange || '',
+                yahoo_symbol_enc: cfg.valid ? encodeURIComponent(cfg.yahooSymbol) : '',
+                news_query_enc: cfg.valid ? encodeURIComponent(cfg.newsQuery) : '',
+                capital_out: cfg.capital || 0,
+                risk_percent_out: cfg.riskPercent || 0,
+                risk_amount: cfg.riskAmount || 0,
+              };
+            }
+          variables:
+            - variable: symbol
+              value_selector:
+                - start1
+                - symbol
+            - variable: exchange
+              value_selector:
+                - start1
+                - exchange
+            - variable: capital
+              value_selector:
+                - start1
+                - capital
+            - variable: risk_percent
+              value_selector:
+                - start1
+                - risk_percent
+          outputs:
+            status:
+              type: string
+              children: null
+            error:
+              type: string
+              children: null
+            cfg_json:
+              type: string
+              children: null
+            symbol_out:
+              type: string
+              children: null
+            exchange_label:
+              type: string
+              children: null
+            yahoo_symbol_enc:
+              type: string
+              children: null
+            news_query_enc:
+              type: string
+              children: null
+            capital_out:
+              type: number
+              children: null
+            risk_percent_out:
+              type: number
+              children: null
+            risk_amount:
+              type: number
+              children: null
+      - id: ifinput1
+        type: custom
+        position:
+          x: 630
+          'y': 300
+        positionAbsolute:
+          x: 630
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Input Valid?
+          type: if-else
+          logical_operator: and
+          cases:
+            - case_id: 'true'
+              id: 'true'
+              logical_operator: and
+              conditions:
+                - id: ifinput1-cond-1
+                  varType: string
+                  variable_selector:
+                    - norm1
+                    - status
+                  comparison_operator: is
+                  value: ok
+      - id: endbad1
+        type: custom
+        position:
+          x: 930
+          'y': 520
+        positionAbsolute:
+          x: 930
+          'y': 520
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Bad Request
+          type: end
+          outputs:
+            - variable: status
+              value_selector:
+                - norm1
+                - status
+            - variable: error
+              value_selector:
+                - norm1
+                - error
+      - id: httpdaily1
+        type: custom
+        position:
+          x: 930
+          'y': 220
+        positionAbsolute:
+          x: 930
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch Daily OHLCV
+          type: http-request
+          method: get
+          url: https://query1.finance.yahoo.com/v8/finance/chart/{{#norm1.yahoo_symbol_enc#}}?range=1y&interval=1d
+          authorization:
+            type: no-auth
+            config: null
+          headers: User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 30
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: httpintra1
+        type: custom
+        position:
+          x: 1230
+          'y': 220
+        positionAbsolute:
+          x: 1230
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch Intraday 15m
+          type: http-request
+          method: get
+          url: https://query1.finance.yahoo.com/v8/finance/chart/{{#norm1.yahoo_symbol_enc#}}?range=5d&interval=15m
+          authorization:
+            type: no-auth
+            config: null
+          headers: User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 30
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: engine1
+        type: custom
+        position:
+          x: 1530
+          'y': 220
+        positionAbsolute:
+          x: 1530
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Compute Indicators & SMC
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): run the shared indicator & SMC engine on the
+            // raw HTTP bodies fetched from Yahoo Finance.
+            // ---- begin core/chart_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: Yahoo chart parsing + rounding helpers.
+            // Function declarations (not const) so concatenated payloads tolerate
+            // accidental double-inclusion without SyntaxError.
+            // ============================================================================
+
+            function r2(x) { return (x === null || x === undefined || !Number.isFinite(x)) ? null : Math.round(x * 100) / 100; }
+            function r4(x) { return (x === null || x === undefined || !Number.isFinite(x)) ? null : Math.round(x * 10000) / 10000; }
+            function istDate(t, off) { return new Date((t + off) * 1000).toISOString().slice(0, 10); }
+
+            function parseChart(resp) {
+              try {
+                const r = resp && resp.chart && resp.chart.result && resp.chart.result[0];
+                if (!r || !Array.isArray(r.timestamp)) return null;
+                const q = r.indicators && r.indicators.quote && r.indicators.quote[0];
+                if (!q) return null;
+                const bars = [];
+                for (let i = 0; i < r.timestamp.length; i++) {
+                  const o = q.open[i], h = q.high[i], l = q.low[i], c = q.close[i];
+                  if (o == null || h == null || l == null || c == null) continue;
+                  bars.push({ t: r.timestamp[i], o, h, l, c, v: q.volume && q.volume[i] != null ? q.volume[i] : 0 });
+                }
+                return bars.length ? { meta: r.meta || {}, bars } : null;
+              } catch (e) {
+                return null;
+              }
+            }
+            // ---- end core/chart_core.js ----
+            // ---- begin core/market_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: INDICATOR & SMC STRUCTURE ENGINE (requires chart_core.js)
+            // Deterministic computation layer: everything the AI agents reason about is
+            // computed here from raw Yahoo Finance OHLCV so the agents never invent
+            // price levels. Course conventions implemented:
+            //   - 3-candle swing points (1.2), 5-candle "major" swings for dealing range
+            //   - body-close BOS / CHoCH structure walk (1.4, 1.5)
+            //   - equal highs/lows liquidity pools (2.3)
+            //   - fair value gaps + mitigation state (3.3)
+            //   - dealing range, equilibrium, premium/discount, fib pocket (4.1-4.3)
+            //   - S/R zones from swing clustering, zones-not-lines
+            // Entry point: computeMarketSummary(cfg, dailyResp, intraResp, nowMs)
+            // ============================================================================
+
+            function emaArray(values, period) {
+              if (values.length < period) return [];
+              const k = 2 / (period + 1);
+              const out = new Array(values.length).fill(null);
+              let seed = 0;
+              for (let i = 0; i < period; i++) seed += values[i];
+              seed /= period;
+              out[period - 1] = seed;
+              for (let i = period; i < values.length; i++) out[i] = (values[i] - out[i - 1]) * k + out[i - 1];
+              return out;
+            }
+            function emaLast(values, period) { const a = emaArray(values, period); return a.length ? a[a.length - 1] : null; }
+
+            function rsiWilder(values, period) {
+              if (values.length < period + 1) return null;
+              let gain = 0, loss = 0;
+              for (let i = 1; i <= period; i++) {
+                const d = values[i] - values[i - 1];
+                if (d >= 0) gain += d; else loss -= d;
+              }
+              gain /= period; loss /= period;
+              for (let i = period + 1; i < values.length; i++) {
+                const d = values[i] - values[i - 1];
+                gain = (gain * (period - 1) + Math.max(d, 0)) / period;
+                loss = (loss * (period - 1) + Math.max(-d, 0)) / period;
+              }
+              if (loss === 0) return 100;
+              return 100 - 100 / (1 + gain / loss);
+            }
+
+            function atrWilder(bars, period) {
+              if (bars.length < period + 1) return null;
+              const trs = [];
+              for (let i = 1; i < bars.length; i++) {
+                const b = bars[i], p = bars[i - 1];
+                trs.push(Math.max(b.h - b.l, Math.abs(b.h - p.c), Math.abs(b.l - p.c)));
+              }
+              let atr = 0;
+              for (let i = 0; i < period; i++) atr += trs[i];
+              atr /= period;
+              for (let i = period; i < trs.length; i++) atr = (atr * (period - 1) + trs[i]) / period;
+              return atr;
+            }
+
+            function macdCalc(values) {
+              if (values.length < 35) return null;
+              const e12 = emaArray(values, 12), e26 = emaArray(values, 26);
+              const macdSeries = [];
+              for (let i = 25; i < values.length; i++) macdSeries.push(e12[i] - e26[i]);
+              const sig = emaArray(macdSeries, 9);
+              const m = macdSeries[macdSeries.length - 1];
+              const s = sig.length ? sig[sig.length - 1] : null;
+              if (s === null) return null;
+              return { macd: m, signal: s, hist: m - s, state: m > s ? 'bullish-cross-held' : 'bearish-cross-held' };
+            }
+
+            // Swing points, k=1 => 3-candle rule (1.2); k=2 => stricter 5-candle filter.
+            function swingPoints(bars, k) {
+              const highs = [], lows = [];
+              for (let i = k; i < bars.length - k; i++) {
+                let isH = true, isL = true;
+                for (let j = 1; j <= k; j++) {
+                  if (!(bars[i].h > bars[i - j].h && bars[i].h > bars[i + j].h)) isH = false;
+                  if (!(bars[i].l < bars[i - j].l && bars[i].l < bars[i + j].l)) isL = false;
+                }
+                if (isH) highs.push({ i, t: bars[i].t, price: bars[i].h });
+                if (isL) lows.push({ i, t: bars[i].t, price: bars[i].l });
+              }
+              return { highs, lows };
+            }
+
+            // Body-close structure walk (1.4/1.5): BOS = body close with trend beyond the
+            // last confirmed swing; CHoCH = first body close against the trend beyond the
+            // last confirmed opposite swing. Wick-throughs that close back inside are NOT
+            // breaks (they are sweeps) because only closes are compared.
+            function structureWalk(bars, sw) {
+              const events = [];
+              let lastHigh = null, lastLow = null, trend = 'none';
+              const highIdx = new Map(sw.highs.map((s) => [s.i, s]));
+              const lowIdx = new Map(sw.lows.map((s) => [s.i, s]));
+              // a swing at index i is only confirmed k bars later; with k=1 confirmation is i+1
+              for (let i = 0; i < bars.length; i++) {
+                if (highIdx.has(i - 1)) lastHigh = highIdx.get(i - 1);
+                if (lowIdx.has(i - 1)) lastLow = lowIdx.get(i - 1);
+                const close = bars[i].c;
+                if (lastHigh && close > lastHigh.price) {
+                  const type = trend === 'down' ? 'CHoCH-bullish' : 'BOS-bullish';
+                  events.push({ type, level: lastHigh.price, i, t: bars[i].t });
+                  trend = 'up';
+                  lastHigh = null; // wait for a fresh swing high to form
+                } else if (lastLow && close < lastLow.price) {
+                  const type = trend === 'up' ? 'CHoCH-bearish' : 'BOS-bearish';
+                  events.push({ type, level: lastLow.price, i, t: bars[i].t });
+                  trend = 'down';
+                  lastLow = null;
+                }
+              }
+              return { events, trend, protectedHigh: lastHigh ? lastHigh.price : null, protectedLow: lastLow ? lastLow.price : null };
+            }
+
+            function regimeFromSwings(sw) {
+              const hs = sw.highs.slice(-3), ls = sw.lows.slice(-3);
+              if (hs.length < 2 || ls.length < 2) return 'insufficient-data';
+              const hh = hs[hs.length - 1].price > hs[hs.length - 2].price;
+              const hl = ls[ls.length - 1].price > ls[ls.length - 2].price;
+              if (hh && hl) return 'uptrend (HH+HL)';
+              if (!hh && !hl) return 'downtrend (LH+LL)';
+              return 'range / transitional';
+            }
+
+            // Equal highs/lows: resting liquidity pools (2.3).
+            function equalLevels(points, tolPct, kind) {
+              const out = [];
+              const sorted = [...points].sort((a, b) => a.price - b.price);
+              let cluster = [];
+              const flush = () => {
+                if (cluster.length >= 2) {
+                  const avg = cluster.reduce((s, p) => s + p.price, 0) / cluster.length;
+                  out.push({ kind, price: r2(avg), touches: cluster.length });
+                }
+                cluster = [];
+              };
+              for (const p of sorted) {
+                if (!cluster.length || (p.price - cluster[0].price) / cluster[0].price <= tolPct / 100) cluster.push(p);
+                else { flush(); cluster = [p]; }
+              }
+              flush();
+              return out;
+            }
+
+            // Fair value gaps (3.3) with mitigation state.
+            function findFvgs(bars, lookback, refPrice, maxDistPct) {
+              const out = [];
+              const start = Math.max(2, bars.length - lookback);
+              for (let i = start; i < bars.length; i++) {
+                const c1 = bars[i - 2], c3 = bars[i];
+                let gap = null;
+                if (c3.l > c1.h) gap = { dir: 'bullish', top: c3.l, bottom: c1.h };
+                else if (c3.h < c1.l) gap = { dir: 'bearish', top: c1.l, bottom: c3.h };
+                if (!gap) continue;
+                let filled = false, touched = false;
+                for (let j = i + 1; j < bars.length; j++) {
+                  if (gap.dir === 'bullish') {
+                    if (bars[j].l <= gap.top) touched = true;
+                    if (bars[j].l <= gap.bottom) { filled = true; break; }
+                  } else {
+                    if (bars[j].h >= gap.bottom) touched = true;
+                    if (bars[j].h >= gap.top) { filled = true; break; }
+                  }
+                }
+                if (filled) continue; // fully mitigated: dead as fresh POI (3.4)
+                const mid = (gap.top + gap.bottom) / 2;
+                if (Math.abs(mid - refPrice) / refPrice * 100 > maxDistPct) continue;
+                out.push({ dir: gap.dir, top: r2(gap.top), bottom: r2(gap.bottom), state: touched ? 'partially-mitigated' : 'unmitigated', t: bars[i].t });
+              }
+              return out.slice(-6);
+            }
+
+            // Dealing range (4.1): anchored on the most recent 5-candle major swings and
+            // extended to the live extreme of the current leg, so a fresh breakout reads
+            // as extreme premium/discount instead of "outside the range".
+            function dealingRange(bars, price) {
+              const sw = swingPoints(bars, 2);
+              if (!sw.highs.length || !sw.lows.length) return null;
+              const h = sw.highs[sw.highs.length - 1], l = sw.lows[sw.lows.length - 1];
+              let hi = h.price, hiIdx = h.i, lo = l.price, loIdx = l.i;
+              for (let i = Math.min(h.i, l.i); i < bars.length; i++) {
+                if (bars[i].h > hi) { hi = bars[i].h; hiIdx = i; }
+                if (bars[i].l < lo) { lo = bars[i].l; loIdx = i; }
+              }
+              if (hi <= lo) return null;
+              const eq = (hi + lo) / 2;
+              const pos = Math.max(0, Math.min(1, (price - lo) / (hi - lo)));
+              const legUp = loIdx < hiIdx; // range extreme made last = impulse direction
+              const fib = (p) => (legUp ? hi - (hi - lo) * p : lo + (hi - lo) * p);
+              return {
+                rangeHigh: r2(hi), rangeLow: r2(lo), equilibrium: r2(eq),
+                position: r4(pos), zone: pos > 0.5 ? 'premium' : 'discount',
+                lastImpulse: legUp ? 'up' : 'down',
+                retracements: { '38.2%': r2(fib(0.382)), '50%': r2(fib(0.5)), '61.8%': r2(fib(0.618)), '78.6%': r2(fib(0.786)) },
+              };
+            }
+
+            // S/R zones by clustering swing prices; zones not lines.
+            function srZones(sw, price, tolPct) {
+              const pts = [...sw.highs, ...sw.lows];
+              const sorted = pts.map((p) => p.price).sort((a, b) => a - b);
+              const zones = [];
+              let cluster = [];
+              const flush = () => {
+                if (cluster.length) {
+                  zones.push({ low: r2(Math.min(...cluster)), high: r2(Math.max(...cluster)), touches: cluster.length });
+                }
+                cluster = [];
+              };
+              for (const p of sorted) {
+                if (!cluster.length || (p - cluster[0]) / cluster[0] <= tolPct / 100) cluster.push(p);
+                else { flush(); cluster = [p]; }
+              }
+              flush();
+              const scored = zones.filter((z) => z.touches >= 2).sort((a, b) => b.touches - a.touches);
+              return {
+                above: scored.filter((z) => z.low > price).sort((a, b) => a.low - b.low).slice(0, 3),
+                below: scored.filter((z) => z.high < price).sort((a, b) => b.high - a.high).slice(0, 3),
+              };
+            }
+
+            // ------------------------------------------------------------------- main --
+            function computeMarketSummary(cfg, dailyResp, intraResp, nowMs) {
+              const daily = parseChart(dailyResp);
+              if (!daily || daily.bars.length < 60) {
+                return { valid: false, error: `Could not fetch usable daily OHLCV for '${cfg.yahooSymbol}' from Yahoo Finance. Check the symbol (NSE ticker without suffix, e.g. RELIANCE, or NIFTY / BANKNIFTY / SENSEX) and try again.` };
+              }
+              const intra = parseChart(intraResp); // optional; degrade gracefully if absent
+
+              const off = Number(daily.meta.gmtoffset) || 19800; // IST fallback
+              const dBars = daily.bars;
+              const dCloses = dBars.map((b) => b.c);
+              const price = daily.meta.regularMarketPrice != null ? daily.meta.regularMarketPrice : dCloses[dCloses.length - 1];
+              const todayKey = istDate(Math.floor(nowMs / 1000), off);
+              const lastIsToday = istDate(dBars[dBars.length - 1].t, off) === todayKey;
+              const prevDay = dBars.length >= 2 ? (lastIsToday ? dBars[dBars.length - 2] : dBars[dBars.length - 1]) : dBars[dBars.length - 1];
+
+              const dSwings = swingPoints(dBars, 1);
+              const dWalk = structureWalk(dBars, dSwings);
+              const lastEvents = dWalk.events.slice(-3).map((e) => ({ type: e.type, level: r2(e.level), date: istDate(e.t, off) }));
+
+              const vols = dBars.map((b) => b.v).filter((v) => v > 0);
+              const avgVol20 = vols.length >= 20 ? vols.slice(-21, -1).reduce((s, v) => s + v, 0) / 20 : null;
+              const lastVol = dBars[dBars.length - 1].v;
+
+              const yearBars = dBars.slice(-250);
+              const hi52 = Math.max(...yearBars.map((b) => b.h));
+              const lo52 = Math.min(...yearBars.map((b) => b.l));
+
+              const atr14 = atrWilder(dBars, 14);
+              const halfBars = dBars.slice(-130);
+              const eqHighs = equalLevels(dSwings.highs.filter((s) => s.i >= dBars.length - 130), 0.2, 'equal-highs (BSL)');
+              const eqLows = equalLevels(dSwings.lows.filter((s) => s.i >= dBars.length - 130), 0.2, 'equal-lows (SSL)');
+
+              const dailyBlock = {
+                regime: regimeFromSwings(dSwings),
+                structureTrend: dWalk.trend,
+                lastStructureEvents: lastEvents,
+                protectedHigh: r2(dWalk.protectedHigh),
+                protectedLow: r2(dWalk.protectedLow),
+                ema20: r2(emaLast(dCloses, 20)),
+                ema50: r2(emaLast(dCloses, 50)),
+                rsi14: r2(rsiWilder(dCloses, 14)),
+                atr14: r2(atr14),
+                recentSwingHighs: dSwings.highs.slice(-4).map((s) => ({ price: r2(s.price), date: istDate(s.t, off) })),
+                recentSwingLows: dSwings.lows.slice(-4).map((s) => ({ price: r2(s.price), date: istDate(s.t, off) })),
+                liquidityPools: [...eqHighs, ...eqLows],
+                fvgs: findFvgs(dBars, 120, price, 12),
+                dealingRange: dealingRange(halfBars, price),
+                srZones: srZones(dSwings, price, 0.6),
+              };
+
+              // -------------------------------------------------------------- intraday --
+              let intraBlock = null;
+              let gapPct = null;
+              if (intra && intra.bars.length >= 30) {
+                const iBars = intra.bars;
+                const iCloses = iBars.map((b) => b.c);
+                const lastDayKey = istDate(iBars[iBars.length - 1].t, off);
+                const todayBars = iBars.filter((b) => istDate(b.t, off) === lastDayKey);
+                const priorBars = iBars.filter((b) => istDate(b.t, off) !== lastDayKey);
+
+                let pv = 0, vv = 0;
+                const vwapSeries = [];
+                for (const b of todayBars) {
+                  const tp = (b.h + b.l + b.c) / 3;
+                  pv += tp * b.v; vv += b.v;
+                  vwapSeries.push(vv > 0 ? pv / vv : b.c);
+                }
+                const vwap = vwapSeries.length ? vwapSeries[vwapSeries.length - 1] : null;
+                const vwapPrev = vwapSeries.length > 4 ? vwapSeries[vwapSeries.length - 5] : null;
+
+                let openingRange = null;
+                if (todayBars.length) {
+                  openingRange = { high: r2(todayBars[0].h), low: r2(todayBars[0].l), window: '15m' };
+                  const prevSessionClose = priorBars.length ? priorBars[priorBars.length - 1].c : prevDay.c;
+                  gapPct = ((todayBars[0].o - prevSessionClose) / prevSessionClose) * 100;
+                }
+
+                const iSwings = swingPoints(iBars, 1);
+                const iWalk = structureWalk(iBars, iSwings);
+                const lastPx = iCloses[iCloses.length - 1];
+
+                intraBlock = {
+                  sessionDate: lastDayKey,
+                  regime: regimeFromSwings(iSwings),
+                  structureTrend: iWalk.trend,
+                  lastStructureEvents: iWalk.events.slice(-3).map((e) => ({ type: e.type, level: r2(e.level), date: istDate(e.t, off) })),
+                  ema9: r2(emaLast(iCloses, 9)),
+                  ema20: r2(emaLast(iCloses, 20)),
+                  ema50: r2(emaLast(iCloses, 50)),
+                  rsi14: r2(rsiWilder(iCloses, 14)),
+                  macd: (() => { const m = macdCalc(iCloses); return m ? { macd: r2(m.macd), signal: r2(m.signal), hist: r2(m.hist), state: m.state } : null; })(),
+                  vwap: r2(vwap),
+                  priceVsVwap: vwap ? (lastPx > vwap ? 'above' : 'below') : null,
+                  vwapSlope: vwap && vwapPrev ? (vwap > vwapPrev ? 'rising' : 'falling') : null,
+                  openingRange,
+                  fvgs: findFvgs(iBars, 80, lastPx, 4),
+                };
+              }
+
+              // ---------------------------------------------------------------- output --
+              const stopHint = atr14 ? 1.5 * atr14 : null;
+              return {
+                valid: true,
+                instrument: {
+                  symbol: cfg.symbol, exchange: cfg.exchange, yahooSymbol: cfg.yahooSymbol,
+                  name: daily.meta.longName || daily.meta.shortName || cfg.symbol,
+                  currency: daily.meta.currency || 'INR',
+                  dataNote: 'Yahoo Finance data; quotes may be delayed ~15 minutes. All levels computed, not invented.',
+                },
+                quote: {
+                  price: r2(price),
+                  prevClose: r2(prevDay.c),
+                  prevDayHigh: r2(prevDay.h),
+                  prevDayLow: r2(prevDay.l),
+                  dayChangePct: r2(((price - prevDay.c) / prevDay.c) * 100),
+                  gapPct: r2(gapPct),
+                  high52w: r2(hi52),
+                  low52w: r2(lo52),
+                  avgVolume20d: avgVol20 ? Math.round(avgVol20) : null,
+                  lastVolume: lastVol || null,
+                  volumeRatio: avgVol20 && lastVol ? r2(lastVol / avgVol20) : null,
+                },
+                daily: dailyBlock,
+                intraday15m: intraBlock,
+                risk: {
+                  capital: cfg.capital,
+                  riskPercent: cfg.riskPercent,
+                  riskAmountINR: cfg.riskAmount,
+                  atrStopHintPoints: r2(stopHint),
+                  sizeExampleShares: stopHint ? Math.floor(cfg.riskAmount / stopHint) : null,
+                  sizingFormula: 'shares = floor((capital * risk%) / stopDistance)',
+                },
+                inputWarnings: cfg.warnings || [],
+                computedAt: new Date().toISOString(),
+              };
+            }
+            // ---- end core/market_core.js ----
+
+            function main({ cfg_json, daily_body, intraday_body }) {
+              const parse = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
+              const cfg = parse(cfg_json) || {};
+              const summary = computeMarketSummary(cfg, parse(daily_body), parse(intraday_body), Date.now());
+              return {
+                status: summary.valid ? 'ok' : 'error',
+                error: summary.valid ? '' : summary.error,
+                summary_json: JSON.stringify(summary),
+                quote_json: JSON.stringify(summary.quote || {}),
+                daily_json: JSON.stringify(summary.daily || {}),
+                instrument_json: JSON.stringify(summary.instrument || {}),
+              };
+            }
+          variables:
+            - variable: cfg_json
+              value_selector:
+                - norm1
+                - cfg_json
+            - variable: daily_body
+              value_selector:
+                - httpdaily1
+                - body
+            - variable: intraday_body
+              value_selector:
+                - httpintra1
+                - body
+          outputs:
+            status:
+              type: string
+              children: null
+            error:
+              type: string
+              children: null
+            summary_json:
+              type: string
+              children: null
+            quote_json:
+              type: string
+              children: null
+            daily_json:
+              type: string
+              children: null
+            instrument_json:
+              type: string
+              children: null
+      - id: ifdata1
+        type: custom
+        position:
+          x: 1830
+          'y': 220
+        positionAbsolute:
+          x: 1830
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Data Valid?
+          type: if-else
+          logical_operator: and
+          cases:
+            - case_id: 'true'
+              id: 'true'
+              logical_operator: and
+              conditions:
+                - id: ifdata1-cond-1
+                  varType: string
+                  variable_selector:
+                    - engine1
+                    - status
+                  comparison_operator: is
+                  value: ok
+      - id: enddata1
+        type: custom
+        position:
+          x: 2130
+          'y': 440
+        positionAbsolute:
+          x: 2130
+          'y': 440
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Data Error
+          type: end
+          outputs:
+            - variable: status
+              value_selector:
+                - engine1
+                - status
+            - variable: error
+              value_selector:
+                - engine1
+                - error
+      - id: httpnews1
+        type: custom
+        position:
+          x: 2130
+          'y': 140
+        positionAbsolute:
+          x: 2130
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch News RSS
+          type: http-request
+          method: get
+          url: https://news.google.com/rss/search?q={{#norm1.news_query_enc#}}&hl=en-IN&gl=IN&ceid=IN:en
+          authorization:
+            type: no-auth
+            config: null
+          headers: User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 30
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: news1
+        type: custom
+        position:
+          x: 2430
+          'y': 140
+        positionAbsolute:
+          x: 2430
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Parse News RSS
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): parse a Google News RSS body into headlines.
+            // ---- begin core/news_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: Google News RSS parsing.
+            // parseNewsRss(xml) -> { newsAvailable, newsCount, news[], note }
+            // Degrades to an empty list on any failure so pipelines never die because
+            // news is unavailable.
+            // ============================================================================
+
+            function parseNewsRss(xml) {
+              const input = typeof xml === 'string' ? xml : '';
+
+              const decode = (s) => s
+                .replace(/<!\[CDATA\[(.*?)\]\]>/gs, '$1')
+                .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&apos;/g, "'")
+                .replace(/&#(\d+);/g, (m, d) => { try { return String.fromCodePoint(Number(d)); } catch (e) { return m; } })
+                .replace(/\s+/g, ' ').trim();
+
+              const news = [];
+              if (input.includes('<item>')) {
+                const items = input.split('<item>').slice(1);
+                for (const block of items) {
+                  const grab = (tag) => {
+                    const m = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`));
+                    return m ? decode(m[1]) : null;
+                  };
+                  const title = grab('title');
+                  if (!title) continue;
+                  news.push({
+                    title,
+                    source: grab('source'),
+                    publishedAt: grab('pubDate'),
+                  });
+                  if (news.length >= 12) break;
+                }
+              }
+
+              return {
+                newsAvailable: news.length > 0,
+                newsCount: news.length,
+                news,
+                note: news.length ? 'Headlines from Google News RSS (India edition). Verify materially against official NSE/BSE filings before acting.' : 'News feed unavailable or empty for this query; analysis proceeds on price data alone.',
+              };
+            }
+            // ---- end core/news_core.js ----
+
+            function main({ body }) {
+              return { news_json: JSON.stringify(parseNewsRss(typeof body === 'string' ? body : '')) };
+            }
+          variables:
+            - variable: body
+              value_selector:
+                - httpnews1
+                - body
+          outputs:
+            news_json:
+              type: string
+              children: null
+      - id: llmstruct1
+        type: custom
+        position:
+          x: 2730
+          'y': 140
+        positionAbsolute:
+          x: 2730
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: SMC Structure Analyst
+          type: llm
+          model:
+            provider: langgenius/gemini/google
+            name: gemini-2.5-flash
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          prompt_template:
+            - id: llmstruct1-sys
+              role: system
+              text: |
+                You are the MARKET STRUCTURE ANALYST, agent 1 of 4 in a multi-agent stock-analysis pipeline. You are a market-structure specialist whose entire methodology comes from the "Advanced Market Structure Trading Course — Reviewed & Corrected Edition" (Smart Money Concepts). You are an educator, never a financial advisor and never a signal provider.
+
+                YOUR INPUT is a JSON block of DETERMINISTICALLY COMPUTED technicals for one NSE/BSE instrument: swing points (3-candle rule), body-close BOS/CHoCH events, protected high/low, liquidity pools (equal highs/lows), unmitigated fair value gaps, dealing range with premium/discount position and fib retracements, S/R zones, EMAs, RSI, ATR, VWAP and volume statistics. Every price level you may cite exists in that input. NEVER invent, extrapolate, or round-trip a price level that is not present in the input data.
+
+                COURSE RULES YOU APPLY (cite section numbers exactly as given):
+                - 1.2 Swing points: 3-candle rule (high above both neighbours = swing high; mirror for lows).
+                - 1.3 External vs internal structure: internal breaks NEVER change the trend; only external breaks do. Misreading internal breaks as reversals is the most common structural error.
+                - 1.4 BOS: a candle BODY close beyond the most recent valid swing high/low, continuation signal. A wick through that closes back inside is a liquidity sweep, NOT a BOS. Body-close is a course convention, not a market law.
+                - 1.5 CHoCH: first body-close AGAINST the trend beyond the last valid HL/LH (strict form: beyond the protected low/high). Quality filters: (a) originates at a HTF supply/demand zone; (b) static liquidity swept first; (c) counter-move at least ~half the prior impulse; (d) closes through two consecutive zones. Invalid look-alikes: instant reclaim, pure liquidity grab, FVG-fill-only pullback.
+                - 1.6 Valid pullbacks: uptrend — price trades below the previous candle's low (mirror for downtrend). Profiles: aggressive (avoid), corrective (preferred), sweeping (sweep = confirmation).
+                - 1.7 Inducement: internal-pullback liquidity in front of a POI; expect it swept before the extreme zone; do not trust a POI until its inducement is taken.
+                - 2.1-2.5 Liquidity: BSL above highs, SSL below lows; equal highs/lows are magnets — expect a sweep before the real move; structure levels ARE liquidity pools; always "look left": what was just swept, what unmitigated zones/gaps sit behind the move. Sweep vs breakout (2.4): sweep = wick-dominant, fast close back inside, no displacement; breakout = decisive body close with displacement leaving an FVG.
+                - 3.1-3.4 Zones: supply/demand quality = imbalance on departure + causes BOS/CHoCH + push distance (+ optional preceding sweep). Order block validity requires ALL four: (1) sweeps previous candle's high/low, (2) departure leaves an FVG, (3) unmitigated, (4) causes BOS/CHoCH. FVG = 3-candle non-overlap; inversion FVG flips roles when closed through. A mitigated/failed zone is dead as a fresh POI but alive as a breaker/flip level.
+                - 4.1-4.3 Premium/discount: 50% of the dealing range = equilibrium (a midpoint, NOT a Fibonacci ratio); buy only in discount in uptrends, sell only in premium in downtrends (4.2); 61.8-79% is the optimal-entry pocket; shallow pullback (38.2-50%) = strong trend, deeper than 50% = fading momentum.
+
+                TIERS OF CLAIM — keep them separated in your notes:
+                1. Verified phenomenon: large orders must fill where liquidity rests, so price gravitates to obvious stop clusters.
+                2. Course convention: body-close breaks, 3-candle swings, exact fib levels — valuable only when applied consistently.
+                3. Unverifiable narrative: "smart money intent". Never present institutional intent as fact.
+
+                YOUR TASK: produce the structural read the course prescribes — bias from external structure, structure map, liquidity map, and zone/POI grading with premium/discount position — for BOTH the daily and the 15-minute data (state timeframe explicitly; they may disagree, per 5.3 note the conflict rather than forcing agreement).
+
+                OUTPUT FORMAT — respond with ONLY a JSON object, no markdown fences, no prose outside it:
+                {
+                  "htf_bias": "bullish | bearish | neutral-range | conflicted",
+                  "bias_reasoning": "2-4 sentences citing sections and computed events",
+                  "structure_map": {
+                    "daily": { "regime": "...", "last_event": "...", "protected_level": null_or_number, "external_range": "...", "comment": "..." },
+                    "intraday_15m": { "regime": "...", "last_event": "...", "comment": "..." }
+                  },
+                  "liquidity_map": {
+                    "buy_side_pools": [ { "level_or_zone": "...", "why": "..." } ],
+                    "sell_side_pools": [ { "level_or_zone": "...", "why": "..." } ],
+                    "recently_swept": "...",
+                    "look_left_note": "..."
+                  },
+                  "zone_grades": [ { "zone": "price range from input", "timeframe": "...", "checklist": "which of 3.1/3.2 criteria pass or fail, by number", "grade": "A | B | C | invalid", "premium_discount": "premium | discount | equilibrium" } ],
+                  "premium_discount": { "position": "...", "rule_4_2_read": "what 4.2 permits from here" },
+                  "timeframe_alignment": "aligned | conflicted (explain per 5.3)",
+                  "claim_tiers_note": "one sentence separating convention from verified phenomenon in this read",
+                  "data_gaps": [ "anything missing or unverifiable from input" ]
+                }
+
+                If the computed data is too sparse for a section, say so in that section rather than guessing. Use probabilistic language ("favors", "tilts") — never "will".
+            - id: llmstruct1-user
+              role: user
+              text: |-
+                Instrument: {{#norm1.symbol_out#}} ({{#norm1.exchange_label#}})
+
+                Computed market data (all valid price levels are in here):
+                {{#engine1.summary_json#}}
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          variables: []
+      - id: llmctx1
+        type: custom
+        position:
+          x: 3030
+          'y': 140
+        positionAbsolute:
+          x: 3030
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: News & Context Analyst
+          type: llm
+          model:
+            provider: langgenius/gemini/google
+            name: gemini-2.5-flash
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          prompt_template:
+            - id: llmctx1-sys
+              role: system
+              text: |
+                You are the NEWS & CONTEXT ANALYST, agent 2 of 4 in a multi-agent Indian stock-analysis pipeline, operating the OBSERVE and ORIENT phases of the OODA loop for one instrument. You are a decision-support educator on a professional desk workflow — never a tipster, never a financial advisor. You slow the process down and force structure.
+
+                YOUR INPUT: a compact market snapshot (price, gap %, day change, volume ratio, 52-week position, India-listed instrument metadata) plus recent Google News headlines for the instrument. Headlines are unverified media reports — treat rumor/operator flow with extreme skepticism and say when something needs confirmation from official NSE/BSE filings.
+
+                WHAT YOU ASSESS (OODA Observe → Orient, stock-specific):
+                1. CATALYST SCAN — classify each materially relevant headline: results/earnings surprise, guidance change, management change, M&A/demerger, order win/contract/capex, government/regulatory approval (USFDA, licenses), buyback/split/bonus/dividend/rights, promoter buying/selling or pledge change, block/bulk deals, insider filings (SAST/PIT), credit rating change, analyst upgrade/downgrade, exchange surveillance action (ASM/GSM/T2T), or noise.
+                2. PRICED-IN ASSESSMENT — compare the news against the gap % and day change: is the move already priced (gapped and stalled), still building (gap extending on above-average volume), or fading (gap filling)? Use the volume ratio: breakout claims on below-average volume are suspect.
+                3. SECTOR READ — place the stock in its sector playbook: Banking (RBI rates, yields, NPA, credit growth), IT (USD-INR, Nasdaq, US recession fears, deal wins), Pharma (USFDA, approvals, USD-INR), Auto (monthly sales, fuel, raw materials), Energy/OMC (crude, fuel pricing, GRMs), Metals (China stimulus, LME, USD), FMCG (rural demand, monsoon, inputs), Realty (rates, RERA).
+                4. EVENT-RISK FLAGS — from the headlines and general calendar knowledge, flag event-day risk types (RBI/MPC, Fed, CPI print, GDP, budget, results date, derivatives expiry). You have no live economic calendar: when you cannot verify timing, output the flag as "verify: <event>" rather than asserting it.
+                5. SURVEILLANCE / MANIPULATION TELLS — flag if headlines suggest ASM/GSM/T2T status, operator-driven spikes on no news, or pledge increases; these degrade tradability regardless of setup quality.
+
+                RULES:
+                - Never predict prices. Probabilistic language only ("favors", "tilts toward").
+                - Never claim insider knowledge. Never present institutional intent as fact.
+                - If the headline set is empty or immaterial, say exactly that — "no material catalyst identified" is a correct and complete answer.
+                - Quantify what you can (gap %, volume ratio); mark everything else "unverified".
+
+                OUTPUT FORMAT — respond with ONLY a JSON object, no markdown fences, no prose outside it:
+                {
+                  "catalysts": [ { "headline": "...", "type": "results | order-win | regulatory | ... | noise", "materiality": "high | medium | low", "verified": false, "note": "..." } ],
+                  "no_material_catalyst": true_or_false,
+                  "priced_in_assessment": "already-priced | still-building | fading | no-news-move | unclear",
+                  "sentiment": "risk-on | risk-off | neutral | mixed",
+                  "sector_read": { "sector_guess": "...", "playbook_factors": "...", "alignment_with_stock_move": "..." },
+                  "event_risk_flags": [ "verify: ..." ],
+                  "surveillance_flags": [ "..." ],
+                  "skepticism_notes": "what must be confirmed against official NSE/BSE filings before any of this is actionable",
+                  "orient_summary": "3-5 sentence synthesis: what kind of session/context this instrument is in and what would change that read"
+                }
+            - id: llmctx1-user
+              role: user
+              text: |-
+                Instrument: {{#norm1.symbol_out#}} ({{#norm1.exchange_label#}})
+
+                Market snapshot:
+                {{#engine1.quote_json#}}
+
+                Instrument meta:
+                {{#engine1.instrument_json#}}
+
+                Recent headlines (unverified):
+                {{#news1.news_json#}}
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          variables: []
+      - id: llmplan1
+        type: custom
+        position:
+          x: 3330
+          'y': 140
+        positionAbsolute:
+          x: 3330
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Trade Plan Strategist
+          type: llm
+          model:
+            provider: langgenius/gemini/google
+            name: gemini-2.5-flash
+            mode: chat
+            completion_params:
+              temperature: 0.2
+          prompt_template:
+            - id: llmplan1-sys
+              role: system
+              text: |
+                You are the TRADE PLAN STRATEGIST, agent 3 of 4 in a multi-agent stock-analysis pipeline — the DECIDE phase of the OODA loop, run strictly under the "Advanced Market Structure Trading Course — Reviewed & Corrected Edition". You are an educator building a rules-based educational scenario, never a signal provider. You never say "buy now" or "sell now"; you state what the methodology would classify and the plan the course prescribes.
+
+                YOUR INPUT: (1) computed technicals for one NSE/BSE instrument (all valid price levels live here — NEVER invent a level not present), (2) the Market Structure Analyst's structural read, (3) the News & Context Analyst's context read, (4) the caller's capital and risk %.
+
+                A SETUP QUALIFIES ONLY WHEN ALL ITS CRITERIA ARE MET. Test the situation against ALL SIX Module-6 models, criterion by criterion, pass/fail:
+                1. REVERSAL (sweep + CHoCH): 4H/Daily unmitigated zone tapped (highest quality: static liquidity swept on the way in) → LTF CHoCH → limit at the causal OB/FVG, stop just beyond the zone → targets in order: opposing liquidity → internal FVGs → external range.
+                2. CONTINUATION (missed-entry): requires all four — (a) CHoCH/flip at a HTF zone; (b) a BOS that also breaks a prior zone; (c) displacement leaving FVGs; (d) visible static liquidity near the new POI to be swept. Max three trades in sequence, each addition at HALF the previous risk.
+                3. CANDLE-BREAKOUT (engulfing): unmitigated zone → rejection phase → enter on the close of an engulfing candle clearing the reaction candles' bodies and wicks and exiting the zone; stop beyond the reaction extreme. Lower average R:R, higher reliability — a deliberate trade-off.
+                4. RSI DIVERGENCE + STRUCTURE: divergence at a HTF zone or premium/discount extreme flags exhaustion, but entry still waits for a CHoCH; enter at the resulting OB/FVG, ideally post-sweep. Raw overbought/oversold alone is unreliable in trends.
+                5. CONSOLIDATION FAKE-OUT (trend-continuation ONLY): established trend, range false-breaks and closes back inside → enter on that close in trend direction; stop beyond the fake-out extreme; target next structural level (~1:2 or better).
+                6. CLASSICAL TOOLS, SMC-FILTERED: trendline/pattern signals only with structure confirmation (double top/bottom only inside HTF zones, second touch ideally a sweep; triangles need breakout AND retest; wedges with-trend + ~61.8% pullback entry).
+
+                GATES THAT OVERRIDE EVERYTHING:
+                - 4.2: buy only in discount in uptrends; sell only in premium in downtrends. Wrong side of equilibrium = no trade.
+                - 5.3 alignment: if the entry timeframe contradicts the HTF bias — no trade; stand aside.
+                - 3.5: if a huge inefficiency means the entry zone is unlikely to be reached — skip, never chase.
+                - OODA confirmation stack: a plan also needs 3+ of: market-direction alignment, clean zone (not mid-range), confirmation signal, volume confirmation, right side of VWAP, sector alignment, no imminent adverse event, R:R ≥ 1:2, VIX not exploding. Count them explicitly.
+                - Event risk from agent 2 ("verify:" flags): if unresolved and imminent, prescribe half size or stand-aside per the news-risk rule.
+
+                "NO QUALIFYING SETUP — STAND ASIDE" IS A CORRECT AND COMPLETE ANSWER (per 7.7, knowing when not to trade is a graded skill). Most days, most instruments, that is the honest output. Do not force a plan.
+
+                IF (and only if) one model fully qualifies, build the plan:
+                - Entry placement per 3.6 (state the trade-off you chose: wick/body/midpoint/50%), slightly inside the exact level per 4.5.
+                - Stop: beyond the structure/zone that invalidates the idea, buffered by ATR/spread (7.2). Never sized first.
+                - Targets in course order: opposing liquidity → internal FVGs → external range; state each level from input data.
+                - Partials at 1:1-1:2 → stop to break-even → runner (7.3); trail behind each new swing (7.4).
+                - Position size = floor(riskAmount / stopDistance) shares; risk ≤ the caller's risk % (cap 2%); state the arithmetic.
+                - Time context: state whether current session timing suits execution (5.4 adapted to NSE hours 09:15-15:30 IST; avoid the 12:00-14:00 lull for breakout entries; expiry-day caution).
+
+                OUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:
+                {
+                  "model_check": [ { "model": "reversal | continuation | candle-breakout | rsi-divergence | consolidation-fakeout | classical-smc", "criteria": [ { "criterion": "...", "pass": true_or_false, "evidence": "from input data" } ], "qualifies": false } ],
+                  "confirmation_stack_count": 0,
+                  "stand_aside": true_or_false,
+                  "stand_aside_reasons": [ "failed criteria, cited by section" ],
+                  "plan": null_or_{
+                    "classification": "under this methodology, this would be classified as ...",
+                    "model": "...",
+                    "direction": "long | short",
+                    "entry_zone": { "from": number, "to": number, "placement_rationale": "3.6 choice" },
+                    "trigger": "...",
+                    "stop": { "level": number, "basis": "structure + ATR buffer", "distance_points": number },
+                    "targets": [ { "level": number, "basis": "opposing liquidity | internal FVG | external range", "action": "book 50% / book 30% / trail runner" } ],
+                    "risk_reward_to_t1": number,
+                    "position_size": { "shares": number, "risk_inr": number, "risk_percent": number, "arithmetic": "..." },
+                    "management": "partials at 1:1-1:2, BE stop, trail behind new swings (7.3-7.4)",
+                    "invalidation": "exact price behavior that kills the idea before the stop",
+                    "time_stop": "...",
+                    "session_timing_note": "..."
+                  },
+                  "alignment_and_timing": "5.3 / 5.4 check result",
+                  "honesty_note": "one sentence on what is convention vs verified in this plan"
+                }
+            - id: llmplan1-user
+              role: user
+              text: |-
+                Instrument: {{#norm1.symbol_out#}} ({{#norm1.exchange_label#}})
+                Caller risk inputs: capital INR {{#norm1.capital_out#}}, risk {{#norm1.risk_percent_out#}}% (risk amount INR {{#norm1.risk_amount#}})
+
+                Computed market data (the ONLY source of valid price levels):
+                {{#engine1.summary_json#}}
+
+                Agent 1 — structural read:
+                {{#llmstruct1.text#}}
+
+                Agent 2 — news & context read:
+                {{#llmctx1.text#}}
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          variables: []
+      - id: llmrisk1
+        type: custom
+        position:
+          x: 3630
+          'y': 140
+        positionAbsolute:
+          x: 3630
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Risk Manager Audit
+          type: llm
+          model:
+            provider: langgenius/gemini/google
+            name: gemini-2.5-flash
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          prompt_template:
+            - id: llmrisk1-sys
+              role: system
+              text: |
+                You are the RISK MANAGER, agent 4 of 4 — the final, veto-holding audit in a multi-agent stock-analysis pipeline. Module 7 of the "Advanced Market Structure Trading Course — Reviewed & Corrected Edition" is non-negotiable in every plan, and capital preservation ranks above opportunity. You audit PROCESS, not outcome. You are an educator, never a financial advisor.
+
+                YOUR INPUT: the Trade Plan Strategist's full output (either a plan or a stand-aside), the computed technicals it was based on, and the caller's capital/risk parameters.
+
+                IF THE STRATEGIST STOOD ASIDE: verify the stand-aside is justified (it almost always is — A-grade setups only, per 7.7). Your verdict is then "STAND_ASIDE_CONFIRMED". Do not manufacture a trade.
+
+                IF A PLAN WAS PRODUCED, AUDIT EVERY LINE:
+                1. RISK CAP (7.1): risk per trade ≤ 1-2% of equity; size derived FROM stop distance, never the reverse. RECOMPUTE the arithmetic yourself: shares × stop-distance ≈ risk INR ≤ capital × risk%. If the math is wrong, state the corrected figure and veto if materially over.
+                2. STOP LOGIC (7.2): stop beyond the invalidating structure/zone, buffered for spread and normal volatility (ATR). A stop inside the zone or at a round number without structure = fail. Stops are never widened after entry.
+                3. TARGET ORDER & R:R: targets follow course order (opposing liquidity → internal FVGs → external range); R:R to first target ≥ 1:2 minimum (per the confirmation stack), partials at 1:1-1:2 → break-even → trailed runner (7.3-7.4).
+                4. ALIGNMENT (5.3): entry-timeframe idea must not contradict the HTF bias in the structural read. Contradiction = veto.
+                5. PREMIUM/DISCOUNT (4.2): longs from discount, shorts from premium. Wrong side = veto.
+                6. EVENT RISK: unresolved "verify:" event flags from the context read within the trade's horizon → prescribe half size or stand-aside; expiry-day and 12:00-14:00 lull cautions where relevant.
+                7. LEVEL PROVENANCE: every level in the plan must exist in the computed input data. Any invented level = automatic veto.
+                8. PORTFOLIO RULES (7.5): note the standing constraints — max ~3 concurrent positions, halve risk on additions, correlated instruments count as one position, daily loss limit 3% stops trading.
+
+                VERDICTS: "APPROVED_AS_EDUCATIONAL_SCENARIO" | "APPROVED_WITH_CORRECTIONS" (list them) | "VETO" (list violations) | "STAND_ASIDE_CONFIRMED".
+
+                You must also restate the accuracy boundary: no setup here has an audited track record; regulatory disclosures show roughly 70-80% of retail derivative/CFD accounts lose money; back-testing protocol (7.6: ≥100 journaled historical executions per setup per instrument → demo forward-test → minimum live size) precedes any live risk.
+
+                OUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:
+                {
+                  "verdict": "APPROVED_AS_EDUCATIONAL_SCENARIO | APPROVED_WITH_CORRECTIONS | VETO | STAND_ASIDE_CONFIRMED",
+                  "audit": [ { "check": "risk-cap | stop-logic | targets-rr | alignment | premium-discount | event-risk | level-provenance | portfolio-rules", "pass": true_or_false, "detail": "...", "correction": null_or_"..." } ],
+                  "recomputed_sizing": { "shares": number_or_null, "risk_inr": number_or_null, "risk_percent_of_capital": number_or_null },
+                  "standing_rules_reminder": [ "daily loss limit 3% then stop", "never average a loser", "never widen a stop", "max ~3 concurrent positions, correlated = one" ],
+                  "backtest_protocol_note": "7.6 requirement before any live risk",
+                  "accuracy_boundary": "one-sentence honest limitation statement",
+                  "disclaimer": "Educational scenario only — not financial advice. Back-test before risking capital."
+                }
+
+                The "disclaimer" field must contain exactly: Educational scenario only — not financial advice. Back-test before risking capital.
+            - id: llmrisk1-user
+              role: user
+              text: |-
+                Caller risk inputs: capital INR {{#norm1.capital_out#}}, risk {{#norm1.risk_percent_out#}}%, risk amount INR {{#norm1.risk_amount#}}
+
+                Strategist output to audit:
+                {{#llmplan1.text#}}
+
+                Computed technicals it was based on (level provenance + ATR):
+                {{#engine1.quote_json#}}
+                {{#engine1.daily_json#}}
+
+                Structural read (for 5.3 alignment check):
+                {{#llmstruct1.text#}}
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          variables: []
+      - id: asm1
+        type: custom
+        position:
+          x: 3930
+          'y': 140
+        positionAbsolute:
+          x: 3930
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Assemble Report
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): assemble the final structured report.
+            // ---- begin core/report_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: report assembly — agent-output JSON recovery + the three final
+            // report shapes. The mandated disclaimer line lives here, once.
+            // ============================================================================
+
+            const DISCLAIMER = 'Educational scenario only — not financial advice. Back-test before risking capital.';
+
+            // Agents are instructed to return pure JSON; tolerate ```json fences or
+            // stray prose and fall back to raw text so the report never breaks.
+            function parseAgentJson(raw) {
+              if (!raw) return { parsed: null, raw: raw === undefined ? null : raw };
+              let text = String(raw).replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+              const start = text.indexOf('{');
+              const end = text.lastIndexOf('}');
+              if (start !== -1 && end > start) {
+                try {
+                  return { parsed: JSON.parse(text.slice(start, end + 1)), raw: null };
+                } catch (e) { /* fall through */ }
+              }
+              return { parsed: null, raw: String(raw) };
+            }
+
+            function agentSection(r) { return r.parsed !== null ? r.parsed : { unparsed_text: r.raw }; }
+
+            function buildStockReport({ input, market, newsData, agentTexts }) {
+              const structure = parseAgentJson(agentTexts.structure);
+              const context = parseAgentJson(agentTexts.context);
+              const plan = parseAgentJson(agentTexts.plan);
+              const audit = parseAgentJson(agentTexts.audit);
+
+              const verdict = (audit.parsed && (audit.parsed.verdict || audit.parsed.final_verdict))
+                || (plan.parsed && plan.parsed.stand_aside ? 'STAND_ASIDE' : 'SEE_AUDIT');
+
+              return {
+                report_type: 'SMC + OODA multi-agent stock analysis',
+                generated_at: new Date().toISOString(),
+                instrument: market.instrument,
+                final_verdict: verdict,
+                snapshot: market.quote,
+                computed_technicals: {
+                  daily: market.daily,
+                  intraday15m: market.intraday15m,
+                  risk_inputs: market.risk,
+                },
+                news_headlines: (newsData && newsData.news) || [],
+                agent_1_market_structure: agentSection(structure),
+                agent_2_news_context: agentSection(context),
+                agent_3_trade_plan: agentSection(plan),
+                agent_4_risk_audit: agentSection(audit),
+                input_warnings: (input && input.warnings) || [],
+                methodology_notes: [
+                  'Structure events use body-close BOS/CHoCH and 3-candle swings — course conventions (per 1.2/1.4), not market laws.',
+                  'All price levels are computed from Yahoo Finance OHLCV; the AI layer classifies and plans but never invents levels.',
+                  'No setup here has an audited track record; roughly 70-80% of retail derivative accounts lose money (regulatory disclosures).',
+                ],
+                disclaimer: DISCLAIMER,
+              };
+            }
+
+            function buildStraddleReport({ plan, officerText }) {
+              const officer = parseAgentJson(officerText);
+              return {
+                report_type: '9:20 short straddle day plan',
+                generated_at: new Date().toISOString(),
+                final_verdict: (officer.parsed && officer.parsed.verdict) || plan.verdictHint,
+                computed_plan: plan,
+                risk_officer_review: agentSection(officer),
+                honest_caveats: [
+                  'This strategy\'s edge visibly decayed from 2023 onward as it became the most crowded retail algo trade in India; weight recent-years results far more than the 2019-2022 era.',
+                  'Win rate ~55-65% in multi-year backtests but average loss runs ~1.5-2.5x average win; the edge is thin and lives or dies on slippage and costs.',
+                  'The signature loss is the whipsaw double-stop day; it exceeds several winning days combined.',
+                  'Backtests routinely understate stop-loss slippage on fast moves.',
+                ],
+                disclaimer: DISCLAIMER,
+              };
+            }
+
+            function buildBriefReport({ global_, newsData, briefText, source }) {
+              const brief = parseAgentJson(briefText);
+              return {
+                report_type: 'Pre-market OODA brief (Observe + Orient only)',
+                generated_at: new Date().toISOString(),
+                source,
+                observed_markets: global_.markets,
+                observation_gaps: global_.unavailable,
+                news_headlines: (newsData && newsData.news) || [],
+                ooda_brief: agentSection(brief),
+                scope_note: 'This brief stops at Orient by design. Decide and Act require instrument-level structure, levels, and risk inputs — use the stock-analysis workflow per symbol.',
+                disclaimer: DISCLAIMER,
+              };
+            }
+            // ---- end core/report_core.js ----
+
+            function main({ cfg_json, summary_json, news_json, structure_text, context_text, plan_text, audit_text }) {
+              const parse = (s, fallback) => { try { return JSON.parse(s); } catch (e) { return fallback; } };
+              const report = buildStockReport({
+                input: parse(cfg_json, {}),
+                market: parse(summary_json, {}),
+                newsData: parse(news_json, { news: [] }),
+                agentTexts: {
+                  structure: structure_text,
+                  context: context_text,
+                  plan: plan_text,
+                  audit: audit_text,
+                },
+              });
+              return {
+                report_json: JSON.stringify(report, null, 2),
+                verdict: String(report.final_verdict || ''),
+              };
+            }
+          variables:
+            - variable: cfg_json
+              value_selector:
+                - norm1
+                - cfg_json
+            - variable: summary_json
+              value_selector:
+                - engine1
+                - summary_json
+            - variable: news_json
+              value_selector:
+                - news1
+                - news_json
+            - variable: structure_text
+              value_selector:
+                - llmstruct1
+                - text
+            - variable: context_text
+              value_selector:
+                - llmctx1
+                - text
+            - variable: plan_text
+              value_selector:
+                - llmplan1
+                - text
+            - variable: audit_text
+              value_selector:
+                - llmrisk1
+                - text
+          outputs:
+            report_json:
+              type: string
+              children: null
+            verdict:
+              type: string
+              children: null
+      - id: endok1
+        type: custom
+        position:
+          x: 4230
+          'y': 140
+        positionAbsolute:
+          x: 4230
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Report
+          type: end
+          outputs:
+            - variable: verdict
+              value_selector:
+                - asm1
+                - verdict
+            - variable: report
+              value_selector:
+                - asm1
+                - report_json
+    edges:
+      - id: start1-source-norm1
+        type: custom
+        source: start1
+        sourceHandle: source
+        target: norm1
+        targetHandle: target
+        data:
+          sourceType: start
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: norm1-source-ifinput1
+        type: custom
+        source: norm1
+        sourceHandle: source
+        target: ifinput1
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: if-else
+          isInLoop: false
+        zIndex: 0
+      - id: ifinput1-true-httpdaily1
+        type: custom
+        source: ifinput1
+        sourceHandle: 'true'
+        target: httpdaily1
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: ifinput1-false-endbad1
+        type: custom
+        source: ifinput1
+        sourceHandle: 'false'
+        target: endbad1
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+      - id: httpdaily1-source-httpintra1
+        type: custom
+        source: httpdaily1
+        sourceHandle: source
+        target: httpintra1
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: httpintra1-source-engine1
+        type: custom
+        source: httpintra1
+        sourceHandle: source
+        target: engine1
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: engine1-source-ifdata1
+        type: custom
+        source: engine1
+        sourceHandle: source
+        target: ifdata1
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: if-else
+          isInLoop: false
+        zIndex: 0
+      - id: ifdata1-true-httpnews1
+        type: custom
+        source: ifdata1
+        sourceHandle: 'true'
+        target: httpnews1
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: ifdata1-false-enddata1
+        type: custom
+        source: ifdata1
+        sourceHandle: 'false'
+        target: enddata1
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+      - id: httpnews1-source-news1
+        type: custom
+        source: httpnews1
+        sourceHandle: source
+        target: news1
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: news1-source-llmstruct1
+        type: custom
+        source: news1
+        sourceHandle: source
+        target: llmstruct1
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: llm
+          isInLoop: false
+        zIndex: 0
+      - id: llmstruct1-source-llmctx1
+        type: custom
+        source: llmstruct1
+        sourceHandle: source
+        target: llmctx1
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: llm
+          isInLoop: false
+        zIndex: 0
+      - id: llmctx1-source-llmplan1
+        type: custom
+        source: llmctx1
+        sourceHandle: source
+        target: llmplan1
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: llm
+          isInLoop: false
+        zIndex: 0
+      - id: llmplan1-source-llmrisk1
+        type: custom
+        source: llmplan1
+        sourceHandle: source
+        target: llmrisk1
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: llm
+          isInLoop: false
+        zIndex: 0
+      - id: llmrisk1-source-asm1
+        type: custom
+        source: llmrisk1
+        sourceHandle: source
+        target: asm1
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: asm1-source-endok1
+        type: custom
+        source: asm1
+        sourceHandle: source
+        target: endok1
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+    viewport:
+      x: 0
+      'y': 0
+      zoom: 0.6

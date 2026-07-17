@@ -8,12 +8,12 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { readNodeSource, readPrompt } = require('./sources');
 
 const ROOT = path.join(__dirname, '..');
 const OUT_DIR = path.join(ROOT, 'workflows');
 
-const readNode = (name) => fs.readFileSync(path.join(ROOT, 'src/nodes', `${name}.js`), 'utf8');
-const readPrompt = (name) => fs.readFileSync(path.join(ROOT, 'src/prompts', `${name}.md`), 'utf8');
+const readNode = readNodeSource;
 
 function stableId(seed) {
   const h = crypto.createHash('sha1').update(seed).digest('hex');

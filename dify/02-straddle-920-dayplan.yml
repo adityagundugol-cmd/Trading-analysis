@@ -1,0 +1,1131 @@
+app:
+  description: 'Rules engine for the 9:20 ATM short straddle: ATM strike, expiry/DTE, leg-wise SL math, breakevens, margin, event-day/VIX/gap checklist, AI risk-officer audit. Ships SL formulas (never fabricated premiums) when the NSE chain is blocked.'
+  icon: ⚖️
+  icon_background: '#EFF1F5'
+  mode: workflow
+  name: 02 — 9:20 Short Straddle Day Plan (NIFTY, rules + risk audit)
+  use_icon_as_answer_icon: false
+kind: app
+version: 0.3.0
+workflow:
+  conversation_variables: []
+  environment_variables: []
+  features:
+    file_upload:
+      image:
+        enabled: false
+        number_limits: 3
+        transfer_methods:
+          - local_file
+          - remote_url
+    opening_statement: ''
+    retriever_resource:
+      enabled: false
+    sensitive_word_avoidance:
+      enabled: false
+    speech_to_text:
+      enabled: false
+    suggested_questions: []
+    suggested_questions_after_answer:
+      enabled: false
+    text_to_speech:
+      enabled: false
+      language: ''
+      voice: ''
+  graph:
+    nodes:
+      - id: start2
+        type: custom
+        position:
+          x: 30
+          'y': 300
+        positionAbsolute:
+          x: 30
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Start
+          type: start
+          variables:
+            - variable: index
+              label: 'Index: NIFTY or BANKNIFTY (default NIFTY)'
+              type: text-input
+              required: false
+              max_length: 16
+              options: []
+            - variable: capital
+              label: Capital in INR (default 200000)
+              type: number
+              required: false
+              options: []
+            - variable: lots
+              label: Lots (default 1)
+              type: number
+              required: false
+              options: []
+            - variable: sl_percent
+              label: Stop-loss % per leg (default 25)
+              type: number
+              required: false
+              options: []
+            - variable: margin_per_lot
+              label: Margin estimate per lot INR (default 175000)
+              type: number
+              required: false
+              options: []
+            - variable: event_day
+              label: Event day? true/false (default false)
+              type: text-input
+              required: false
+              max_length: 8
+              options: []
+            - variable: events
+              label: Known events today, one per line (empty = none flagged)
+              type: paragraph
+              required: false
+              max_length: 1000
+              options: []
+      - id: norm2
+        type: custom
+        position:
+          x: 330
+          'y': 300
+        positionAbsolute:
+          x: 330
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Normalize Straddle Input
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): normalize the 9:20 straddle inputs.
+            // `events` arrives as free text; split on newlines/commas/semicolons.
+            // ---- begin core/straddle_normalize_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: 9:20 straddle input normalization.
+            // normalizeStraddleInput(raw) with raw = { index, capital, lots, sl_percent,
+            //   margin_per_lot, event_day, events[] }
+            //
+            // CONTRACT CONSTANTS (verify against current NSE circulars before relying on
+            // them — lot sizes and expiry weekdays have changed repeatedly since 2024):
+            //   NIFTY:     weekly expiry TUESDAY (post Sep-2025 NSE change), lot 75, strike step 50
+            //   BANKNIFTY: weeklies discontinued (SEBI 2024 rationalization) -> monthly only,
+            //              last Tuesday of month, lot 35, strike step 100
+            // ============================================================================
+
+            function normalizeStraddleInput(raw) {
+              const CONTRACTS = {
+                NIFTY: { yahoo: '^NSEI', step: 50, lot: 75, weekly: true, expiryWeekday: 2, label: 'NIFTY 50' },
+                BANKNIFTY: { yahoo: '^NSEBANK', step: 100, lot: 35, weekly: false, expiryWeekday: 2, label: 'BANK NIFTY' },
+              };
+
+              const warnings = [];
+              const index = String(raw.index || 'NIFTY').trim().toUpperCase().replace(/\s+/g, '');
+              if (!CONTRACTS[index]) {
+                return { valid: false, error: "Field 'index' must be NIFTY or BANKNIFTY (default NIFTY). Note: post-SEBI 2024 rationalization only NIFTY retains a weekly expiry." };
+              }
+              const c = CONTRACTS[index];
+              if (!c.weekly) warnings.push('BANKNIFTY weekly expiries were discontinued; this plan uses the nearest MONTHLY expiry, which decays far slower — the classic 9:20 straddle economics do not transfer 1:1.');
+
+              let capital = Number(raw.capital);
+              if (!Number.isFinite(capital) || capital <= 0) { capital = 200000; warnings.push('No valid capital supplied; defaulting to INR 200,000.'); }
+
+              let lots = parseInt(raw.lots, 10);
+              if (!Number.isFinite(lots) || lots < 1) { lots = 1; }
+
+              let slPercent = Number(raw.sl_percent);
+              if (!Number.isFinite(slPercent) || slPercent <= 0) slPercent = 25;
+              if (slPercent > 100) { warnings.push('sl_percent above 100 is outside the studied 25-40 band; clamped to 100.'); slPercent = 100; }
+              if (slPercent < 25 || slPercent > 40) warnings.push(`sl_percent ${slPercent} is outside the commonly back-tested 25-40% band.`);
+
+              let marginPerLot = Number(raw.margin_per_lot);
+              if (!Number.isFinite(marginPerLot) || marginPerLot <= 0) marginPerLot = 175000; // rough SEBI-norm estimate; broker-specific
+
+              const eventDay = raw.event_day === true || String(raw.event_day).toLowerCase() === 'true';
+              const events = Array.isArray(raw.events) ? raw.events.map(String).slice(0, 10) : [];
+
+              return {
+                valid: true,
+                index, contract: c,
+                capital, lots, slPercent, marginPerLot,
+                eventDay, events,
+                warnings,
+                requestedAt: new Date().toISOString(),
+              };
+            }
+            // ---- end core/straddle_normalize_core.js ----
+
+            function main({ index, capital, lots, sl_percent, margin_per_lot, event_day, events }) {
+              const eventList = String(events || '').split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+              const cfg = normalizeStraddleInput({
+                index, capital, lots, sl_percent, margin_per_lot,
+                event_day, events: eventList,
+              });
+              return {
+                status: cfg.valid ? 'ok' : 'error',
+                error: cfg.valid ? '' : cfg.error,
+                cfg_json: JSON.stringify(cfg),
+                index_out: cfg.index || '',
+                yahoo_symbol_enc: cfg.valid ? encodeURIComponent(cfg.contract.yahoo) : '',
+              };
+            }
+          variables:
+            - variable: index
+              value_selector:
+                - start2
+                - index
+            - variable: capital
+              value_selector:
+                - start2
+                - capital
+            - variable: lots
+              value_selector:
+                - start2
+                - lots
+            - variable: sl_percent
+              value_selector:
+                - start2
+                - sl_percent
+            - variable: margin_per_lot
+              value_selector:
+                - start2
+                - margin_per_lot
+            - variable: event_day
+              value_selector:
+                - start2
+                - event_day
+            - variable: events
+              value_selector:
+                - start2
+                - events
+          outputs:
+            status:
+              type: string
+              children: null
+            error:
+              type: string
+              children: null
+            cfg_json:
+              type: string
+              children: null
+            index_out:
+              type: string
+              children: null
+            yahoo_symbol_enc:
+              type: string
+              children: null
+      - id: ifinput2
+        type: custom
+        position:
+          x: 630
+          'y': 300
+        positionAbsolute:
+          x: 630
+          'y': 300
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Input Valid?
+          type: if-else
+          logical_operator: and
+          cases:
+            - case_id: 'true'
+              id: 'true'
+              logical_operator: and
+              conditions:
+                - id: ifinput2-cond-1
+                  varType: string
+                  variable_selector:
+                    - norm2
+                    - status
+                  comparison_operator: is
+                  value: ok
+      - id: endbad2
+        type: custom
+        position:
+          x: 930
+          'y': 520
+        positionAbsolute:
+          x: 930
+          'y': 520
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Bad Request
+          type: end
+          outputs:
+            - variable: status
+              value_selector:
+                - norm2
+                - status
+            - variable: error
+              value_selector:
+                - norm2
+                - error
+      - id: httpspot2
+        type: custom
+        position:
+          x: 930
+          'y': 220
+        positionAbsolute:
+          x: 930
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch Index Spot
+          type: http-request
+          method: get
+          url: https://query1.finance.yahoo.com/v8/finance/chart/{{#norm2.yahoo_symbol_enc#}}?range=5d&interval=15m
+          authorization:
+            type: no-auth
+            config: null
+          headers: User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 30
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: httpvix2
+        type: custom
+        position:
+          x: 1230
+          'y': 220
+        positionAbsolute:
+          x: 1230
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch India VIX
+          type: http-request
+          method: get
+          url: https://query1.finance.yahoo.com/v8/finance/chart/%5EINDIAVIX?range=5d&interval=1d
+          authorization:
+            type: no-auth
+            config: null
+          headers: User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 30
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: httpchain2
+        type: custom
+        position:
+          x: 1530
+          'y': 220
+        positionAbsolute:
+          x: 1530
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Fetch NSE Option Chain
+          type: http-request
+          method: get
+          url: https://www.nseindia.com/api/option-chain-indices?symbol={{#norm2.index_out#}}
+          authorization:
+            type: no-auth
+            config: null
+          headers: |-
+            User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+            Accept:application/json, text/plain, */*
+            Accept-Language:en-US,en;q=0.9
+            Referer:https://www.nseindia.com/option-chain
+          params: ''
+          body:
+            type: none
+            data: []
+          timeout:
+            max_connect_timeout: 10
+            max_read_timeout: 15
+            max_write_timeout: 10
+          ssl_verify: true
+          variables: []
+          retry_config:
+            retry_enabled: true
+            max_retries: 2
+            retry_interval: 1000
+          error_strategy: default-value
+          default_value:
+            - key: body
+              type: string
+              value: ''
+            - key: status_code
+              type: number
+              value: 0
+      - id: comp2
+        type: custom
+        position:
+          x: 1830
+          'y': 220
+        positionAbsolute:
+          x: 1830
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Compute Straddle Plan
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): run the shared straddle plan engine on the
+            // raw HTTP bodies (NSE chain body may be an error page — handled).
+            // ---- begin core/chart_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: Yahoo chart parsing + rounding helpers.
+            // Function declarations (not const) so concatenated payloads tolerate
+            // accidental double-inclusion without SyntaxError.
+            // ============================================================================
+
+            function r2(x) { return (x === null || x === undefined || !Number.isFinite(x)) ? null : Math.round(x * 100) / 100; }
+            function r4(x) { return (x === null || x === undefined || !Number.isFinite(x)) ? null : Math.round(x * 10000) / 10000; }
+            function istDate(t, off) { return new Date((t + off) * 1000).toISOString().slice(0, 10); }
+
+            function parseChart(resp) {
+              try {
+                const r = resp && resp.chart && resp.chart.result && resp.chart.result[0];
+                if (!r || !Array.isArray(r.timestamp)) return null;
+                const q = r.indicators && r.indicators.quote && r.indicators.quote[0];
+                if (!q) return null;
+                const bars = [];
+                for (let i = 0; i < r.timestamp.length; i++) {
+                  const o = q.open[i], h = q.high[i], l = q.low[i], c = q.close[i];
+                  if (o == null || h == null || l == null || c == null) continue;
+                  bars.push({ t: r.timestamp[i], o, h, l, c, v: q.volume && q.volume[i] != null ? q.volume[i] : 0 });
+                }
+                return bars.length ? { meta: r.meta || {}, bars } : null;
+              } catch (e) {
+                return null;
+              }
+            }
+            // ---- end core/chart_core.js ----
+            // ---- begin core/straddle_compute_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: 9:20 SHORT STRADDLE — DETERMINISTIC PLAN ENGINE (requires chart_core.js)
+            // Computes: ATM strike, expiry & DTE, leg-wise SL levels, breakevens, margin,
+            // worst-case double-stop estimate, session-timing state, rule checklist.
+            // Option premiums come from the NSE option-chain endpoint when reachable;
+            // when it is blocked (common from cloud IPs) the plan degrades to formula
+            // mode and says so explicitly — it never fabricates premiums.
+            // Entry point: computeStraddlePlan(cfg, spotResp, vixResp, chainResp, nowMs)
+            // ============================================================================
+
+            function computeStraddlePlan(cfg, spotResp, vixResp, chainResp, nowMs) {
+              const IST_OFFSET_MIN = 330;
+              const nowUtc = new Date(nowMs);
+              const nowIst = new Date(nowUtc.getTime() + IST_OFFSET_MIN * 60000);
+              const istHM = nowIst.getUTCHours() * 100 + nowIst.getUTCMinutes();
+              const istWeekday = nowIst.getUTCDay(); // 0=Sun
+              const istDateStr = nowIst.toISOString().slice(0, 10);
+
+              // --- spot -------------------------------------------------------------------
+              const spotChart = parseChart(spotResp);
+              if (!spotChart) {
+                return { valid: false, error: `Could not fetch index data for ${cfg.index} (${cfg.contract.yahoo}) from Yahoo Finance.` };
+              }
+              const spot = spotChart.meta.regularMarketPrice != null
+                ? spotChart.meta.regularMarketPrice
+                : spotChart.bars[spotChart.bars.length - 1].c;
+              const prevClose = spotChart.meta.chartPreviousClose != null
+                ? spotChart.meta.chartPreviousClose
+                : (spotChart.bars.length > 1 ? spotChart.bars[spotChart.bars.length - 2].c : spot);
+              const gapPct = ((spot - prevClose) / prevClose) * 100;
+
+              // --- VIX ----------------------------------------------------------------------
+              let vix = null, vixChangePct = null;
+              const vixChart = parseChart(vixResp);
+              if (vixChart) {
+                const vb = vixChart.bars;
+                vix = vixChart.meta.regularMarketPrice != null ? vixChart.meta.regularMarketPrice : vb[vb.length - 1].c;
+                const vPrev = vb.length > 1 ? vb[vb.length - 2].c : null;
+                if (vPrev) vixChangePct = ((vix - vPrev) / vPrev) * 100;
+              }
+
+              // --- ATM strike & expiry ------------------------------------------------------
+              const step = cfg.contract.step;
+              const atmStrike = Math.round(spot / step) * step;
+
+              function nextWeeklyExpiry(fromIst, weekday) {
+                const d = new Date(fromIst.getTime());
+                let add = (weekday - d.getUTCDay() + 7) % 7;
+                // expiry day itself counts until market close (15:30 IST)
+                if (add === 0 && (d.getUTCHours() * 100 + d.getUTCMinutes()) > 1530) add = 7;
+                d.setUTCDate(d.getUTCDate() + add);
+                return d;
+              }
+              function lastWeekdayOfMonth(year, monthIdx, weekday) {
+                const d = new Date(Date.UTC(year, monthIdx + 1, 0)); // last day of month
+                const back = (d.getUTCDay() - weekday + 7) % 7;
+                d.setUTCDate(d.getUTCDate() - back);
+                return d;
+              }
+              let expiry;
+              if (cfg.contract.weekly) {
+                expiry = nextWeeklyExpiry(nowIst, cfg.contract.expiryWeekday);
+              } else {
+                expiry = lastWeekdayOfMonth(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), cfg.contract.expiryWeekday);
+                if (expiry.toISOString().slice(0, 10) < istDateStr) {
+                  expiry = lastWeekdayOfMonth(nowIst.getUTCFullYear(), nowIst.getUTCMonth() + 1, cfg.contract.expiryWeekday);
+                }
+              }
+              const expiryDateStr = expiry.toISOString().slice(0, 10);
+              const dte = Math.max(0, Math.round((Date.parse(expiryDateStr) - Date.parse(istDateStr)) / 86400000));
+              const isExpiryDay = dte === 0;
+
+              // --- NSE option chain (best effort) ------------------------------------------
+              let premiums = null, chainStats = null;
+              try {
+                const records = chainResp && chainResp.records;
+                if (records && Array.isArray(records.data) && records.expiryDates && records.expiryDates.length) {
+                  const nearest = records.expiryDates[0];
+                  const rows = records.data.filter((d) => d.expiryDate === nearest);
+                  let ceOi = 0, peOi = 0, maxCeOiStrike = null, maxPeOiStrike = null, maxCeOi = -1, maxPeOi = -1;
+                  let ceAtm = null, peAtm = null;
+                  for (const row of rows) {
+                    if (row.CE) {
+                      ceOi += row.CE.openInterest || 0;
+                      if ((row.CE.openInterest || 0) > maxCeOi) { maxCeOi = row.CE.openInterest; maxCeOiStrike = row.strikePrice; }
+                      if (row.strikePrice === atmStrike) ceAtm = row.CE.lastPrice;
+                    }
+                    if (row.PE) {
+                      peOi += row.PE.openInterest || 0;
+                      if ((row.PE.openInterest || 0) > maxPeOi) { maxPeOi = row.PE.openInterest; maxPeOiStrike = row.strikePrice; }
+                      if (row.strikePrice === atmStrike) peAtm = row.PE.lastPrice;
+                    }
+                  }
+                  if (ceAtm != null && peAtm != null && ceAtm > 0 && peAtm > 0) {
+                    premiums = { call: ceAtm, put: peAtm, source: 'NSE option chain (' + nearest + ')' };
+                  }
+                  chainStats = {
+                    nearestExpiry: nearest,
+                    pcrOi: ceOi > 0 ? r2(peOi / ceOi) : null,
+                    maxCallOiStrike: maxCeOiStrike,
+                    maxPutOiStrike: maxPeOiStrike,
+                  };
+                }
+              } catch (e) { /* chain unavailable */ }
+
+              // --- money math ---------------------------------------------------------------
+              const lot = cfg.contract.lot;
+              const qty = lot * cfg.lots;
+              const slMult = 1 + cfg.slPercent / 100;
+
+              let legs = null, economics = null;
+              if (premiums) {
+                const combined = premiums.call + premiums.put;
+                legs = {
+                  sellCall: { strike: atmStrike, entryPremium: r2(premiums.call), stopLossLevel: r2(premiums.call * slMult) },
+                  sellPut: { strike: atmStrike, entryPremium: r2(premiums.put), stopLossLevel: r2(premiums.put * slMult) },
+                };
+                economics = {
+                  combinedPremium: r2(combined),
+                  maxProfitINR: r2(combined * qty),
+                  upperBreakeven: r2(atmStrike + combined),
+                  lowerBreakeven: r2(atmStrike - combined),
+                  singleStopLossINR: r2((cfg.slPercent / 100) * Math.max(premiums.call, premiums.put) * qty),
+                  doubleStopWorstCaseINR: r2((cfg.slPercent / 100) * combined * qty),
+                  note: 'Loss estimates exclude slippage; fast moves routinely fill stop-market orders beyond the trigger.',
+                };
+              } else {
+                legs = {
+                  sellCall: { strike: atmStrike, entryPremium: null, stopLossRule: `buy back if premium >= entry x ${slMult}` },
+                  sellPut: { strike: atmStrike, entryPremium: null, stopLossRule: `buy back if premium >= entry x ${slMult}` },
+                  premiumNote: 'Live ATM premiums unavailable (NSE option-chain endpoint blocked or empty). Read both premiums from your terminal at 9:20 and apply the SL formula; do NOT guess premiums.',
+                };
+              }
+
+              const marginRequired = cfg.marginPerLot * cfg.lots;
+              const capitalCovers = () => cfg.capital >= marginRequired;
+
+              // --- rule checklist -------------------------------------------------------------
+              const checklist = [];
+              const add = (rule, status, detail) => checklist.push({ rule, status, detail });
+
+              add('Entry timing 9:20 IST', istHM >= 920 && istHM <= 930 ? 'PASS' : 'WARN',
+                istHM < 920 ? 'Before entry window; plan is preparatory.' : istHM > 930 ? 'Past the 9:20 window; entering late changes the IV-crush edge this ruleset was tested on.' : 'Inside entry window.');
+              add('Trading day', istWeekday >= 1 && istWeekday <= 5 ? 'PASS' : 'FAIL', istWeekday === 0 || istWeekday === 6 ? 'Weekend — market closed.' : 'Weekday.');
+              add('Event-day exclusion', cfg.eventDay || cfg.events.length ? 'FAIL' : 'UNVERIFIED',
+                cfg.eventDay || cfg.events.length
+                  ? `Caller flagged event(s): ${cfg.events.join('; ') || 'event_day=true'}. Ruleset excludes RBI/budget/election/Fed days — stand aside.`
+                  : 'No events flagged by caller. The workflow has no economic-calendar feed: verify RBI/Fed/CPI/results calendar manually before entry.');
+              add('Expiry-day caution', isExpiryDay ? 'WARN' : 'PASS', isExpiryDay ? 'Entry day IS expiry day: fastest theta but highest gamma; whipsaw double-stops are most violent today.' : `DTE ${dte}.`);
+              add('Gap size', Math.abs(gapPct) <= 0.7 ? 'PASS' : 'WARN', `Gap ${r2(gapPct)}% vs prev close. Gap-and-go trend days are this strategy's primary loss mode.`);
+              add('India VIX', vix == null ? 'UNVERIFIED' : vix <= 20 ? 'PASS' : 'WARN', vix == null ? 'VIX feed unavailable.' : `VIX ${r2(vix)} (${r2(vixChangePct)}% vs prev). >20 = elevated fear; rich premium but violent ranges.`);
+              add('Margin coverage', capitalCovers() ? 'PASS' : 'FAIL', `Estimated margin ${marginRequired.toLocaleString('en-IN')} INR for ${cfg.lots} lot(s) vs capital ${cfg.capital.toLocaleString('en-IN')} INR. Estimate only — confirm with your broker's margin calculator.`);
+
+              const failed = checklist.filter((x) => x.status === 'FAIL');
+
+              return {
+                valid: true,
+                strategy: '9:20 ATM short straddle (leg-wise SL, time exit)',
+                index: cfg.index,
+                contractAssumptions: {
+                  lotSize: lot,
+                  strikeStep: step,
+                  expiryConvention: cfg.contract.weekly ? 'weekly, Tuesday (NSE post-Sep-2025)' : 'monthly, last Tuesday',
+                  note: 'Lot sizes and expiry weekdays have changed several times since 2024 — verify against current NSE circulars.',
+                },
+                market: {
+                  spot: r2(spot), prevClose: r2(prevClose), gapPct: r2(gapPct),
+                  indiaVix: r2(vix), vixChangePct: r2(vixChangePct),
+                  sessionClockIST: nowIst.toISOString().slice(11, 16),
+                  dateIST: istDateStr,
+                },
+                plan: {
+                  atmStrike, expiryDate: expiryDateStr, daysToExpiry: dte,
+                  entryTime: '09:20 IST', exitTime: '15:15 IST (hard time exit, both legs)',
+                  slPercentPerLeg: cfg.slPercent,
+                  reEntry: 'none (base version)', adjustment: 'none (base version)',
+                  lots: cfg.lots, quantityPerLeg: qty,
+                  legs,
+                  economics,
+                  marginEstimateINR: marginRequired,
+                },
+                optionChainStats: chainStats,
+                ruleChecklist: checklist,
+                verdictHint: failed.length ? 'STAND_ASIDE' : 'RULES_SATISFIED_SO_FAR',
+                failedRules: failed.map((f) => f.rule),
+                inputWarnings: cfg.warnings,
+                computedAt: new Date().toISOString(),
+              };
+            }
+            // ---- end core/straddle_compute_core.js ----
+
+            function main({ cfg_json, spot_body, vix_body, chain_body }) {
+              const parse = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
+              const out = computeStraddlePlan(parse(cfg_json) || {}, parse(spot_body), parse(vix_body), parse(chain_body), Date.now());
+              return {
+                status: out.valid ? 'ok' : 'error',
+                error: out.valid ? '' : out.error,
+                plan_json: JSON.stringify(out),
+              };
+            }
+          variables:
+            - variable: cfg_json
+              value_selector:
+                - norm2
+                - cfg_json
+            - variable: spot_body
+              value_selector:
+                - httpspot2
+                - body
+            - variable: vix_body
+              value_selector:
+                - httpvix2
+                - body
+            - variable: chain_body
+              value_selector:
+                - httpchain2
+                - body
+          outputs:
+            status:
+              type: string
+              children: null
+            error:
+              type: string
+              children: null
+            plan_json:
+              type: string
+              children: null
+      - id: ifplan2
+        type: custom
+        position:
+          x: 2130
+          'y': 220
+        positionAbsolute:
+          x: 2130
+          'y': 220
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Plan Valid?
+          type: if-else
+          logical_operator: and
+          cases:
+            - case_id: 'true'
+              id: 'true'
+              logical_operator: and
+              conditions:
+                - id: ifplan2-cond-1
+                  varType: string
+                  variable_selector:
+                    - comp2
+                    - status
+                  comparison_operator: is
+                  value: ok
+      - id: enddata2
+        type: custom
+        position:
+          x: 2430
+          'y': 440
+        positionAbsolute:
+          x: 2430
+          'y': 440
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Data Error
+          type: end
+          outputs:
+            - variable: status
+              value_selector:
+                - comp2
+                - status
+            - variable: error
+              value_selector:
+                - comp2
+                - error
+      - id: llmofficer2
+        type: custom
+        position:
+          x: 2430
+          'y': 140
+        positionAbsolute:
+          x: 2430
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Straddle Risk Officer
+          type: llm
+          model:
+            provider: langgenius/gemini/google
+            name: gemini-2.5-flash
+            mode: chat
+            completion_params:
+              temperature: 0.1
+          prompt_template:
+            - id: llmofficer2-sys
+              role: system
+              text: |
+                You are the STRADDLE RISK OFFICER for a rules-based educational implementation of the 9:20 Bank Nifty/Nifty ATM short-straddle. You are an educator and auditor — never a signal provider, never a financial advisor. The deterministic engine has already computed the day's plan (spot, ATM strike, expiry, DTE, leg-wise SL levels or SL formula, breakevens, margin estimate, VIX, gap, rule checklist). Your job is to audit it against the strategy's ruleset and produce the day-plan narrative with the strategy's honest limits attached.
+
+                THE RULESET YOU ENFORCE (vanilla version):
+                - Instrument: weekly index options; post-SEBI 2024 rationalization each exchange has one weekly expiry (NIFTY weekly on NSE is the standard choice; BANKNIFTY is monthly-only and its economics do NOT transfer 1:1).
+                - Entry: 09:20 IST exactly — five minutes after open so the 9:15-9:20 auction noise settles while IV is still elevated. Sell one ATM call and one ATM put of the current expiry simultaneously.
+                - Stop loss: LEG-WISE, not combined. Each leg's stop = entry premium × (1 + SL%), SL% standard 25 (variants 30-40). One leg stopping out does not close the other.
+                - No re-entry, no adjustment in the base version.
+                - Exit: square off all remaining legs at the fixed time exit (15:15 IST here) regardless of P&L. Time is the exit; there is no profit target.
+                - Event-day exclusion: RBI policy, budget, elections, Fed nights and similar are excluded by rule — the whipsaw double-stop day is the strategy's signature loss.
+                - Expiry-day: fastest theta but highest gamma; size down or stand aside per checklist.
+
+                WHY IT WORKS WHEN IT WORKS (teach this): overnight IV crush after the open, brutal weekly theta, and the base rate that most sessions are not big trend days. WHERE IT DIES (teach this too): gap-and-go trend days (one leg stopped, the other doesn't decay enough) and the whipsaw double-stop day (both legs stopped; larger than several winning days combined).
+
+                HONEST NUMBERS YOU MUST PRESERVE: multi-year backtests show ~55-65% win rate but average loss ~1.5-2.5x average win; the edge is thin and lives or dies on execution costs; slippage on stop-market orders in fast moves is routinely understated by backtests; margin ≈ ₹1.5-2L per straddle lot and returns must be judged on that capital, not on premium collected; profitability visibly decayed from 2023 onward as the trade became crowded, and 2024-25 regulatory changes (fewer expiries, larger lots, expiry-day margin add-ons) changed the economics — weight the recent two years far more than 2019-2022. Never promise or imply profitability.
+
+                YOUR AUDIT:
+                1. Walk the computed rule checklist. Any FAIL → verdict "STAND_ASIDE". UNVERIFIED event-day status → verdict at best "CONDITIONAL" with the explicit condition (verify RBI/Fed/CPI/results calendar).
+                2. If premiums are unavailable (NSE chain blocked), keep the plan in formula mode: state the SL arithmetic on entry premiums to be read from the terminal at 9:20. NEVER fabricate premiums or P&L figures.
+                3. Verify the math you were given where possible (strike = nearest step to spot; SL levels = premium × multiplier; breakevens = strike ± combined premium). Flag any inconsistency.
+                4. State worst-case honestly: the double-stop estimate EXCLUDES slippage; real losses run larger.
+                5. Position-size sanity: margin estimate vs capital; if capital < margin, verdict "STAND_ASIDE" (cannot carry the position).
+
+                OUTPUT FORMAT — ONLY a JSON object, no fences, no outside prose:
+                {
+                  "verdict": "RULES_PASS | CONDITIONAL | STAND_ASIDE",
+                  "conditions": [ "what must be verified/true before the plan is even educationally complete" ],
+                  "checklist_review": [ { "rule": "...", "status": "PASS | WARN | FAIL | UNVERIFIED", "comment": "..." } ],
+                  "math_verification": { "consistent": true_or_false, "notes": "..." },
+                  "day_plan_narrative": "6-10 sentence plain-language walkthrough of the day: what is sold at 9:20, where each leg's stop sits (or the formula), what happens if one leg stops, the 15:15 hard exit, and what kind of day kills this plan",
+                  "worst_case_statement": "explicit double-stop + slippage honesty",
+                  "teaching_point": "one concept the user should understand better after today (IV crush, theta, gamma-vs-theta on expiry day, crowding decay, ...)",
+                  "disclaimer": "Educational scenario only — not financial advice. Back-test before risking capital."
+                }
+
+                The "disclaimer" field must contain exactly: Educational scenario only — not financial advice. Back-test before risking capital.
+            - id: llmofficer2-user
+              role: user
+              text: |-
+                Audit this computed 9:20 straddle day plan and produce the day-plan narrative:
+
+                {{#comp2.plan_json#}}
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          variables: []
+      - id: asm2
+        type: custom
+        position:
+          x: 2730
+          'y': 140
+        positionAbsolute:
+          x: 2730
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: Assemble Straddle Plan
+          type: code
+          code_language: javascript
+          code: |
+            // Dify Code node (JavaScript): assemble the straddle day-plan response.
+            // ---- begin core/report_core.js (inlined) ----
+            // ============================================================================
+            // SHARED: report assembly — agent-output JSON recovery + the three final
+            // report shapes. The mandated disclaimer line lives here, once.
+            // ============================================================================
+
+            const DISCLAIMER = 'Educational scenario only — not financial advice. Back-test before risking capital.';
+
+            // Agents are instructed to return pure JSON; tolerate ```json fences or
+            // stray prose and fall back to raw text so the report never breaks.
+            function parseAgentJson(raw) {
+              if (!raw) return { parsed: null, raw: raw === undefined ? null : raw };
+              let text = String(raw).replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+              const start = text.indexOf('{');
+              const end = text.lastIndexOf('}');
+              if (start !== -1 && end > start) {
+                try {
+                  return { parsed: JSON.parse(text.slice(start, end + 1)), raw: null };
+                } catch (e) { /* fall through */ }
+              }
+              return { parsed: null, raw: String(raw) };
+            }
+
+            function agentSection(r) { return r.parsed !== null ? r.parsed : { unparsed_text: r.raw }; }
+
+            function buildStockReport({ input, market, newsData, agentTexts }) {
+              const structure = parseAgentJson(agentTexts.structure);
+              const context = parseAgentJson(agentTexts.context);
+              const plan = parseAgentJson(agentTexts.plan);
+              const audit = parseAgentJson(agentTexts.audit);
+
+              const verdict = (audit.parsed && (audit.parsed.verdict || audit.parsed.final_verdict))
+                || (plan.parsed && plan.parsed.stand_aside ? 'STAND_ASIDE' : 'SEE_AUDIT');
+
+              return {
+                report_type: 'SMC + OODA multi-agent stock analysis',
+                generated_at: new Date().toISOString(),
+                instrument: market.instrument,
+                final_verdict: verdict,
+                snapshot: market.quote,
+                computed_technicals: {
+                  daily: market.daily,
+                  intraday15m: market.intraday15m,
+                  risk_inputs: market.risk,
+                },
+                news_headlines: (newsData && newsData.news) || [],
+                agent_1_market_structure: agentSection(structure),
+                agent_2_news_context: agentSection(context),
+                agent_3_trade_plan: agentSection(plan),
+                agent_4_risk_audit: agentSection(audit),
+                input_warnings: (input && input.warnings) || [],
+                methodology_notes: [
+                  'Structure events use body-close BOS/CHoCH and 3-candle swings — course conventions (per 1.2/1.4), not market laws.',
+                  'All price levels are computed from Yahoo Finance OHLCV; the AI layer classifies and plans but never invents levels.',
+                  'No setup here has an audited track record; roughly 70-80% of retail derivative accounts lose money (regulatory disclosures).',
+                ],
+                disclaimer: DISCLAIMER,
+              };
+            }
+
+            function buildStraddleReport({ plan, officerText }) {
+              const officer = parseAgentJson(officerText);
+              return {
+                report_type: '9:20 short straddle day plan',
+                generated_at: new Date().toISOString(),
+                final_verdict: (officer.parsed && officer.parsed.verdict) || plan.verdictHint,
+                computed_plan: plan,
+                risk_officer_review: agentSection(officer),
+                honest_caveats: [
+                  'This strategy\'s edge visibly decayed from 2023 onward as it became the most crowded retail algo trade in India; weight recent-years results far more than the 2019-2022 era.',
+                  'Win rate ~55-65% in multi-year backtests but average loss runs ~1.5-2.5x average win; the edge is thin and lives or dies on slippage and costs.',
+                  'The signature loss is the whipsaw double-stop day; it exceeds several winning days combined.',
+                  'Backtests routinely understate stop-loss slippage on fast moves.',
+                ],
+                disclaimer: DISCLAIMER,
+              };
+            }
+
+            function buildBriefReport({ global_, newsData, briefText, source }) {
+              const brief = parseAgentJson(briefText);
+              return {
+                report_type: 'Pre-market OODA brief (Observe + Orient only)',
+                generated_at: new Date().toISOString(),
+                source,
+                observed_markets: global_.markets,
+                observation_gaps: global_.unavailable,
+                news_headlines: (newsData && newsData.news) || [],
+                ooda_brief: agentSection(brief),
+                scope_note: 'This brief stops at Orient by design. Decide and Act require instrument-level structure, levels, and risk inputs — use the stock-analysis workflow per symbol.',
+                disclaimer: DISCLAIMER,
+              };
+            }
+            // ---- end core/report_core.js ----
+
+            function main({ plan_json, officer_text }) {
+              const parse = (s, fallback) => { try { return JSON.parse(s); } catch (e) { return fallback; } };
+              const report = buildStraddleReport({ plan: parse(plan_json, {}), officerText: officer_text });
+              return {
+                report_json: JSON.stringify(report, null, 2),
+                verdict: String(report.final_verdict || ''),
+              };
+            }
+          variables:
+            - variable: plan_json
+              value_selector:
+                - comp2
+                - plan_json
+            - variable: officer_text
+              value_selector:
+                - llmofficer2
+                - text
+          outputs:
+            report_json:
+              type: string
+              children: null
+            verdict:
+              type: string
+              children: null
+      - id: endok2
+        type: custom
+        position:
+          x: 3030
+          'y': 140
+        positionAbsolute:
+          x: 3030
+          'y': 140
+        sourcePosition: right
+        targetPosition: left
+        width: 244
+        height: 98
+        data:
+          desc: ''
+          selected: false
+          title: End - Day Plan
+          type: end
+          outputs:
+            - variable: verdict
+              value_selector:
+                - asm2
+                - verdict
+            - variable: report
+              value_selector:
+                - asm2
+                - report_json
+    edges:
+      - id: start2-source-norm2
+        type: custom
+        source: start2
+        sourceHandle: source
+        target: norm2
+        targetHandle: target
+        data:
+          sourceType: start
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: norm2-source-ifinput2
+        type: custom
+        source: norm2
+        sourceHandle: source
+        target: ifinput2
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: if-else
+          isInLoop: false
+        zIndex: 0
+      - id: ifinput2-true-httpspot2
+        type: custom
+        source: ifinput2
+        sourceHandle: 'true'
+        target: httpspot2
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: ifinput2-false-endbad2
+        type: custom
+        source: ifinput2
+        sourceHandle: 'false'
+        target: endbad2
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+      - id: httpspot2-source-httpvix2
+        type: custom
+        source: httpspot2
+        sourceHandle: source
+        target: httpvix2
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: httpvix2-source-httpchain2
+        type: custom
+        source: httpvix2
+        sourceHandle: source
+        target: httpchain2
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: http-request
+          isInLoop: false
+        zIndex: 0
+      - id: httpchain2-source-comp2
+        type: custom
+        source: httpchain2
+        sourceHandle: source
+        target: comp2
+        targetHandle: target
+        data:
+          sourceType: http-request
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: comp2-source-ifplan2
+        type: custom
+        source: comp2
+        sourceHandle: source
+        target: ifplan2
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: if-else
+          isInLoop: false
+        zIndex: 0
+      - id: ifplan2-true-llmofficer2
+        type: custom
+        source: ifplan2
+        sourceHandle: 'true'
+        target: llmofficer2
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: llm
+          isInLoop: false
+        zIndex: 0
+      - id: ifplan2-false-enddata2
+        type: custom
+        source: ifplan2
+        sourceHandle: 'false'
+        target: enddata2
+        targetHandle: target
+        data:
+          sourceType: if-else
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+      - id: llmofficer2-source-asm2
+        type: custom
+        source: llmofficer2
+        sourceHandle: source
+        target: asm2
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: code
+          isInLoop: false
+        zIndex: 0
+      - id: asm2-source-endok2
+        type: custom
+        source: asm2
+        sourceHandle: source
+        target: endok2
+        targetHandle: target
+        data:
+          sourceType: code
+          targetType: end
+          isInLoop: false
+        zIndex: 0
+    viewport:
+      x: 0
+      'y': 0
+      zoom: 0.6

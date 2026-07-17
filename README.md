@@ -1,8 +1,14 @@
-# Trading Analysis — n8n Multi-Agent Suite (NSE/BSE)
+# Trading Analysis — Multi-Agent Suite for n8n and Dify.ai (NSE/BSE)
 
-Three importable [n8n](https://n8n.io) workflows that together form an AI-powered, rules-based
-analysis system for Indian markets, built on Smart Money Concepts (SMC), the OODA decision loop,
-and the classic 9:20 short-straddle ruleset.
+An AI-powered, rules-based analysis system for Indian markets, built on Smart Money Concepts
+(SMC), the OODA decision loop, and the classic 9:20 short-straddle ruleset — shipped for **two
+platforms** from one shared codebase:
+
+- **n8n**: three importable JSON workflows in [`workflows/`](workflows/)
+- **Dify.ai**: three importable DSL YAML apps in [`dify/`](dify/)
+
+Both ports compile from the same `src/core/` engine modules and the same agent prompts, and the
+test suite proves their computed analysis is byte-identical on the same inputs.
 
 > **Read this first.** This system is educational decision-support, not a signal service and not
 > financial advice. No setup here has an audited track record. Regulatory disclosures show roughly
@@ -11,13 +17,43 @@ and the classic 9:20 short-straddle ruleset.
 
 ## The three workflows
 
-| File | What it does | Trigger |
-|---|---|---|
-| [`workflows/01-stock-analysis-agent.json`](workflows/01-stock-analysis-agent.json) | Full multi-agent analysis of any NSE/BSE stock or index: market data → deterministic indicator & SMC engine → news → 4 sequential AI agents → structured JSON report | `POST /webhook/analyze-stock` |
-| [`workflows/02-straddle-920-dayplan.json`](workflows/02-straddle-920-dayplan.json) | 9:20 ATM short-straddle rules engine: ATM strike, expiry/DTE, leg-wise SL math, breakevens, margin, event-day/VIX/gap checklist, AI risk-officer audit | `POST /webhook/straddle-920` |
-| [`workflows/03-premarket-ooda-brief.json`](workflows/03-premarket-ooda-brief.json) | Pre-market OODA brief: 18-instrument global scan (US/Asia/Europe/commodities/USD-INR/VIX) + India news → Observe/Orient brief with **no trade calls** | Cron 08:30 IST Mon–Fri, plus `POST /webhook/premarket-brief` |
+| Workflow | What it does | n8n trigger | Dify trigger |
+|---|---|---|---|
+| **01 Stock Analysis Agent** | Full multi-agent analysis of any NSE/BSE stock or index: market data → deterministic indicator & SMC engine → news → 4 sequential AI agents → structured JSON report | `POST /webhook/analyze-stock` | Run app / workflow API with `inputs` |
+| **02 Straddle 9:20 Day Plan** | 9:20 ATM short-straddle rules engine: ATM strike, expiry/DTE, leg-wise SL math, breakevens, margin, event-day/VIX/gap checklist, AI risk-officer audit | `POST /webhook/straddle-920` | Run app / workflow API with `inputs` |
+| **03 Pre-Market OODA Brief** | Pre-market OODA brief: 18-instrument global scan (US/Asia/Europe/commodities/USD-INR/VIX) + India news → Observe/Orient brief with **no trade calls** | Cron 08:30 IST Mon–Fri + webhook | Workflow API (schedule externally — Dify has no cron) |
 
-## Quick start
+## Quick start — Dify.ai
+
+1. **Import**: Dify Studio → *Create App → Import DSL file* → pick each YAML in [`dify/`](dify/)
+   (DSL version 0.3.0, built for Dify 1.x).
+2. **Model**: the LLM nodes reference **Google Gemini** (`gemini-2.5-flash`). If Dify flags the
+   model on import, install the Gemini plugin from the Marketplace, add your
+   [aistudio.google.com](https://aistudio.google.com) API key under *Settings → Model Provider*,
+   then open each LLM node and reselect the model (four nodes in app 01, one each in 02 and 03).
+3. **Run**: from the app UI (fill the form fields), or over the API:
+
+```bash
+curl -X POST "https://api.dify.ai/v1/workflows/run" \
+  -H "Authorization: Bearer YOUR-APP-API-KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"inputs": {"symbol": "RELIANCE", "exchange": "NSE", "capital": 500000, "risk_percent": 1},
+       "response_mode": "blocking", "user": "trader-1"}'
+```
+
+The structured report is in `data.outputs.report` (JSON string) with a top-level `verdict`.
+Error paths end at dedicated End nodes returning `{status: "error", error: "..."}`.
+
+Platform notes for Dify:
+- **No cron trigger exists in Dify** — for the daily pre-market brief, point any external
+  scheduler (cron, GitHub Actions, or n8n itself) at app 03's workflow-run API at 08:30 IST.
+- Dify Code nodes run in a sandbox **without network access**, so all HTTP happens in
+  HTTP-Request nodes; feed failures degrade gracefully (default-value error strategy) instead of
+  killing the run.
+- App 03 fetches all 18 global instruments in **one** Yahoo spark call (both known response
+  shapes of that endpoint are handled).
+
+## Quick start — n8n
 
 1. **Import**: n8n → *Workflows → Import from file* → pick each JSON in [`workflows/`](workflows/).
 2. **Gemini credential**: create a free API key at [aistudio.google.com](https://aistudio.google.com),
@@ -85,28 +121,35 @@ pipeline, agent roster, and design decisions.
 | AI model (default `gemini-2.5-flash`) | each Gemini node → `modelName` (e.g. `models/gemini-2.5-pro` for deeper reasoning) |
 | Straddle SL % / lots / margin estimate | request body (`sl_percent`, `lots`, `margin_per_lot`) |
 | Lot sizes, strike steps, expiry weekday | constants at the top of **Normalize Straddle Input** — ⚠️ these change by exchange circular; verify before relying on them (assumed: NIFTY weekly Tue / lot 75 / step 50; BANKNIFTY monthly / lot 35 / step 100) |
-| Brief schedule (default 08:30 IST) | **Schedule 8:30 IST** node, cron `0 3 * * 1-5` (UTC) |
-| Global scan instruments | **Build Ticker List** Code node |
-| Webhook auth | add Header Auth on the webhook nodes if your n8n is public |
+| Brief schedule (default 08:30 IST) | n8n: **Schedule 8:30 IST** node, cron `0 3 * * 1-5` (UTC); Dify: external scheduler |
+| Global scan instruments | `GLOBAL_TICKERS` in `src/core/global_core.js` (n8n: **Build Ticker List** node; Dify: baked into the aggregate node + spark URL — rebuild after editing) |
+| Webhook auth | n8n: add Header Auth on the webhook nodes; Dify: workflow API keys are per-app |
 
 ## Development
 
-Workflow JSONs are **compiled artifacts**. Sources live in `src/`:
+The n8n JSONs and Dify YAMLs are **compiled artifacts** with one shared engine:
 
 ```
-src/nodes/       Code-node payloads (indicator & SMC engine, parsers, assemblers)
-src/prompts/     agent system prompts (course rules, output contracts)
-src/workflows/   workflow graph definitions (nodes + connections)
-tools/build.js   compiles src -> workflows/*.json (stable node IDs)
-tools/validate.js structural validation of the built JSON
-tests/run-tests.js executes the SHIPPED Code payloads against Yahoo-schema fixtures
+src/core/            shared logic: indicator & SMC engine, straddle math, news
+                     parser, global scan, report assembly (single source of truth)
+src/nodes/           n8n Code-node shims (@include core files + n8n I/O)
+src/dify_nodes/      Dify Code-node shims (@include core files + main() I/O)
+src/prompts/         agent system prompts, shared verbatim by both platforms
+src/workflows/       n8n graph definitions        -> tools/build.js      -> workflows/*.json
+src/dify_workflows/  Dify DSL graph definitions   -> tools/build_dify.js -> dify/*.yml
+tools/validate.js        structural validation of the built n8n JSON
+tools/validate_dify.js   structural validation of the built Dify YAML
+tests/run-tests.js       91 assertions against the shipped n8n payloads
+tests/run-tests-dify.js  46 assertions against the shipped Dify payloads,
+                         including PARITY checks (Dify output === n8n output)
 ```
 
 ```bash
-npm test   # build + validate + 91 tests, zero dependencies (Node >= 18)
+npm install   # dev-only dependency (js-yaml) for building/testing; artifacts need nothing
+npm test      # build both platforms + validate + 137 assertions (Node >= 18)
 ```
 
-Edit sources, run `npm test`, commit both the source and the rebuilt JSON.
+Edit sources, run `npm test`, commit sources and the rebuilt artifacts together.
 
 ## Known limitations (honest list)
 

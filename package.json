@@ -2,13 +2,16 @@
   "name": "trading-analysis-n8n-suite",
   "version": "1.0.0",
   "private": true,
-  "description": "Multi-agent n8n workflow suite for AI-powered NSE/BSE stock analysis (SMC + OODA), a 9:20 straddle rules engine, and a scheduled pre-market brief.",
+  "description": "Multi-agent workflow suite (n8n JSON + Dify DSL YAML) for AI-powered NSE/BSE stock analysis (SMC + OODA), a 9:20 straddle rules engine, and a pre-market brief.",
   "scripts": {
-    "build": "node tools/build.js",
-    "validate": "node tools/validate.js",
-    "test": "node tools/build.js && node tools/validate.js && node tests/run-tests.js"
+    "build": "node tools/build.js && node tools/build_dify.js",
+    "validate": "node tools/validate.js && node tools/validate_dify.js",
+    "test": "npm run build && npm run validate && node tests/run-tests.js && node tests/run-tests-dify.js"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "js-yaml": "^5.2.1"
   }
 }

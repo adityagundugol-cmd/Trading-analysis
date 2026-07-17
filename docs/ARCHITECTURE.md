@@ -2,8 +2,9 @@
 
 ## System overview
 
-Three n8n workflows share one design philosophy: **deterministic computation feeds probabilistic
-classification**. Code nodes compute every number (indicators, structure, levels); AI agents only
+Three workflows — shipped for both **n8n** (`workflows/*.json`) and **Dify.ai** (`dify/*.yml`)
+from one shared codebase — follow one design philosophy: **deterministic computation feeds
+probabilistic classification**. Code nodes compute every number (indicators, structure, levels); AI agents only
 classify, grade against the course's checklists, and assemble plans. A final risk agent audits and
 can veto. This split exists because LLMs are unreliable at arithmetic and prone to inventing
 plausible-looking price levels — so they are never asked to do either.
@@ -93,20 +94,48 @@ HTTP nodes run with `neverError` + retry so transient feed failures degrade (new
 instead of aborting; only missing *price* data is fatal, because everything downstream depends
 on it.
 
-## Build system
+## Shared-core build system (one engine, two platforms)
+
+All analysis logic lives once, in `src/core/`:
+
+| Module | Contents |
+|---|---|
+| `chart_core.js` | Yahoo v8 chart parsing, rounding, IST date math |
+| `market_core.js` | the indicator & SMC engine (`computeMarketSummary`) |
+| `normalize_core.js` | stock-request validation, index mapping, Module-7 risk clamps |
+| `straddle_normalize_core.js` | contract constants + straddle input validation |
+| `straddle_compute_core.js` | ATM/expiry/SL/margin math + rule checklist (`computeStraddlePlan`) |
+| `news_core.js` | Google News RSS parsing |
+| `global_core.js` | `GLOBAL_TICKERS` table + global-scan row extraction/grouping |
+| `report_core.js` | agent-JSON recovery, the three report shapes, the disclaimer line |
+
+Platform payloads are thin **shims** that `// @include` core files and adapt I/O:
+
+- `src/nodes/*.js` (n8n): read upstream data via `$('Node Name')`, return `[{json}]`.
+- `src/dify_nodes/*.js` (Dify): define `function main({inputs})` over HTTP body strings and
+  return flat objects with `*_json` string fields (Dify code-node outputs are schema-declared
+  and depth-limited, and its sandbox has no network access — serialization keeps outputs flat
+  and all HTTP in HTTP-Request nodes).
+
+`tools/sources.js` performs single-level `@include` expansion for both builds. The Dify test
+suite closes the loop with **parity assertions**: the engine payload extracted from the built
+YAML and the one from the built JSON must produce byte-identical output on identical fixtures.
+
+## n8n build
 
 Hand-writing hundreds of lines of JS and prompt text inside JSON string literals is an escaping
 minefield, so the importable JSONs are compiled:
 
 - `src/workflows/*.js` declare graphs with factory helpers (`lib.js`) pinning node
   `type`/`typeVersion` conventions in one place.
-- `tools/build.js` injects `src/nodes/*.js` as `jsCode` and `src/prompts/*.md` as system messages,
-  and assigns **content-stable node IDs** (sha1 of workflow+node name) so rebuilds diff cleanly.
+- `tools/build.js` injects the expanded shim sources as `jsCode` and `src/prompts/*.md` as system
+  messages, and assigns **content-stable node IDs** (sha1 of workflow+node name) so rebuilds diff
+  cleanly.
 - `tools/validate.js` enforces: parseable JSON, unique names/ids, all connection endpoints exist,
   every `$('Name')` expression resolves to a real node, every agent has an `ai_languageModel`
   connection, all functional nodes are reachable from a trigger, Code payloads compile, and
   response-mode webhooks have respond nodes.
-- `tests/run-tests.js` (91 assertions, zero deps) extracts the **shipped** `jsCode` from the built
+- `tests/run-tests.js` (91 assertions) extracts the **shipped** `jsCode` from the built
   artifacts and executes it with stubbed `$input`/`$` against Yahoo-schema fixtures: exact-value
   checks (RSI=100 on monotonic rise, ATR on constant range, FVG bounds, equal-high pools, ATM
   strike rounding, leg SL = premium×1.25, breakevens, PCR), behavioral checks (structure walk
@@ -116,6 +145,32 @@ minefield, so the importable JSONs are compiled:
 Pinned node versions: `webhook@2`, `httpRequest@4.2`, `code@2`, `if@2.2`, `respondToWebhook@1.1`,
 `scheduleTrigger@1.2`, `@n8n/n8n-nodes-langchain.agent@1.7`, `lmChatGoogleGemini@1` — all long-
 supported by n8n 1.x; newer n8n keeps loading older typeVersions.
+
+## Dify build
+
+- `src/dify_workflows/*.js` declare React-Flow-style graphs (nodes + edges) via `lib.js`
+  factories; `tools/build_dify.js` emits DSL **version 0.3.0** YAML with `js-yaml` (dev-only
+  dependency — the shipped YAML is standalone).
+- Graph shape per app: `start` (typed form inputs replace n8n's webhook body) → `code` normalize
+  → `if-else` on `status == "ok"` (error branch to a dedicated `end` returning
+  `{status, error}`) → `http-request` fetches (with `default-value` error strategy + retries so
+  transient feed failures degrade) → `code` engine → sequential `llm` nodes (provider
+  `langgenius/gemini/google`, `gemini-2.5-flash`; swap in any provider after import) → `code`
+  assemble → `end` returning `report` + `verdict`.
+- Differences from the n8n port, by platform constraint:
+  - **No cron trigger** — app 03 is API-invoked; schedule it externally.
+  - **No per-item fan-out** at n8n's Merge/item level — app 03 fetches all 18 instruments in one
+    Yahoo `spark` call; the aggregator handles both known spark response shapes.
+  - **Sandboxed code nodes** (no network, declared outputs, depth limits) — shims serialize
+    nested results into `*_json` string outputs which LLM prompts reference as
+    `{{#node.var#}}` templates.
+- `tools/validate_dify.js` enforces: parseable YAML, app/graph invariants, unique node ids, edge
+  endpoints + `true/false` branch completeness, every `value_selector` and `{{#id.var#}}`
+  reference resolving to a real node output, code nodes compiling and defining `main()`, LLM
+  nodes carrying system+user prompts, and full reachability from `start`.
+- `tests/run-tests-dify.js` (46 assertions) extracts code from the built YAML and runs it on the
+  shared fixtures, asserting behavior AND **byte-parity with the n8n engine** (clock frozen,
+  volatile timestamps stripped), plus prompt-source integrity and spark-URL completeness.
 
 ## Extension points
 
